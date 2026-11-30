@@ -22,7 +22,6 @@ use crate::ffi::raw::*;
 use crate::session::read::ReadStorage;
 use crate::{CompletedRead, ResourceError, SessionError};
 use std::ffi::c_void;
-use std::rc::Rc;
 use std::sync::Arc;
 
 pub(crate) struct RegisteredBuffer {
@@ -54,7 +53,7 @@ impl RegisteredBuffer {
     ) -> Result<Self, SessionError> {
         let raw = domain.inner.as_ptr()?;
         let mr = handle::own(
-            vec![Rc::clone(&domain.inner)],
+            vec![Arc::clone(&domain.inner)],
             "MR",
             "fi_mr_reg",
             // SAFETY: data is fixed-address boxed storage. The returned MR

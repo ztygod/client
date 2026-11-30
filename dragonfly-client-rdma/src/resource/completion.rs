@@ -23,7 +23,7 @@ use super::{
 };
 use crate::ResourceError;
 #[cfg(all(target_os = "linux", feature = "rdma"))]
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[cfg(all(target_os = "linux", feature = "rdma"))]
 pub(crate) mod operation {
@@ -172,7 +172,7 @@ pub(super) fn open_cq(
     let raw = domain.inner.as_ptr()?;
     let api = domain.inner.api;
     let inner = Handle::create(
-        Some(Rc::clone(&domain.inner)),
+        Some(Arc::clone(&domain.inner)),
         None,
         api,
         "CQ",

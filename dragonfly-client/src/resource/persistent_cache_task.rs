@@ -37,7 +37,6 @@ use dragonfly_api::scheduler::v2::{
     UploadPersistentCacheTaskFailedRequest, UploadPersistentCacheTaskFinishedRequest,
     UploadPersistentCacheTaskStartedRequest,
 };
-use dragonfly_client_backend::BackendFactory;
 use dragonfly_client_config::dfdaemon::Config;
 use dragonfly_client_core::{error::DownloadFromParentFailed, Error};
 use dragonfly_client_core::{
@@ -46,7 +45,6 @@ use dragonfly_client_core::{
 };
 use dragonfly_client_storage::{metadata, Storage};
 use dragonfly_client_util::{id_generator::IDGenerator, shutdown};
-use leaky_bucket::RateLimiter;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -96,10 +94,7 @@ impl PersistentCacheTask {
         id_generator: Arc<IDGenerator>,
         storage: Arc<Storage>,
         scheduler_client: Arc<SchedulerClient>,
-        backend_factory: Arc<BackendFactory>,
-        download_bandwidth_limiter: Arc<RateLimiter>,
-        prefetch_bandwidth_limiter: Arc<RateLimiter>,
-        back_to_source_bandwidth_limiter: Arc<RateLimiter>,
+        piece: Arc<piece::Piece>,
         shutdown: shutdown::Shutdown,
         shutdown_complete_tx: mpsc::UnboundedSender<()>,
     ) -> ClientResult<Self> {
@@ -108,14 +103,7 @@ impl PersistentCacheTask {
             id_generator: id_generator.clone(),
             storage: storage.clone(),
             scheduler_client,
-            piece: Arc::new(piece::Piece::new(
-                config.clone(),
-                storage.clone(),
-                backend_factory.clone(),
-                download_bandwidth_limiter,
-                prefetch_bandwidth_limiter,
-                back_to_source_bandwidth_limiter,
-            )?),
+            piece,
             parent_selector: Arc::new(PersistentCacheParentSelector::new(
                 config.clone(),
                 id_generator.clone(),
@@ -1153,6 +1141,7 @@ impl PersistentCacheTask {
                     download_ip: None,
                     download_tcp_port: None,
                     download_quic_port: None,
+                    download_rdma_addr: None,
                 })
                 .collect(),
         )
@@ -1193,7 +1182,6 @@ impl PersistentCacheTask {
                 in_stream_tx: Sender<AnnouncePersistentCachePeerRequest>,
                 interrupt: Arc<AtomicBool>,
                 finished_pieces: Arc<Mutex<Vec<metadata::Piece>>>,
-                protocol: String,
                 parent_selector: Arc<PersistentCacheParentSelector>,
             ) -> ClientResult<metadata::Piece> {
                 let piece_id = piece_manager.persistent_cache_id(task_id.as_str(), number);
@@ -1363,8 +1351,8 @@ impl PersistentCacheTask {
                     });
 
                 info!(
-                    "finished persistent cache piece {} from parent {:?}  using protocol {}",
-                    piece_id, metadata.parent_id, protocol,
+                    "finished persistent cache piece {} from parent {:?}",
+                    piece_id, metadata.parent_id,
                 );
 
                 let mut finished_pieces = finished_pieces.lock().await;
@@ -1381,7 +1369,6 @@ impl PersistentCacheTask {
             let in_stream_tx = in_stream_tx.clone();
             let interrupt = interrupt.clone();
             let finished_pieces = finished_pieces.clone();
-            let protocol = self.config.download.protocol.clone();
             let parent_selector = self.parent_selector.clone();
             let permit = semaphore.clone().acquire_owned().await.unwrap();
             join_set.spawn(
@@ -1401,7 +1388,6 @@ impl PersistentCacheTask {
                         in_stream_tx,
                         interrupt,
                         finished_pieces,
-                        protocol,
                         parent_selector,
                     )
                     .await

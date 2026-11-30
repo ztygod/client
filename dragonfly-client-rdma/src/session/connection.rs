@@ -27,7 +27,7 @@ use crate::resource::endpoint::{Endpoint, EventQueue};
 use crate::resource::handle;
 use crate::resource::memory::RegisteredBuffer;
 use crate::{CompletionQueue, CqOptions, Domain, Fabric, ResourceBudget, SessionError};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -298,25 +298,43 @@ impl Session {
                 None => session.register(zeroed(limit)?, false)?,
             };
             buffer.data_mut()?[..message.len()].copy_from_slice(message);
-            let (buffer, _) = session.transfer(buffer, Kind::Send, 0, 0, message.len())?;
+            let (buffer, _) =
+                session.transfer(buffer, Kind::Send, 0, 0, message.len(), Progress::default())?;
             session.resources_mut()?.send_buffer = Some(buffer);
             Ok(())
         })
     }
     /// Receive one control message. Returned bytes do not borrow registered memory.
     pub fn receive(&mut self) -> Result<Vec<u8>, SessionError> {
-        self.transaction(|session| {
-            let limit = session.resources()?.budget.limits().max_message_size;
-            let buffer = match session.resources_mut()?.receive_buffer.take() {
-                Some(buffer) => buffer,
-                None => session.register(zeroed(limit)?, false)?,
-            };
-            let (buffer, length) = session.transfer(buffer, Kind::Receive, 0, 0, limit)?;
-            let mut bytes = zeroed(length)?;
-            bytes.copy_from_slice(&buffer.data()?[..length]);
-            session.resources_mut()?.receive_buffer = Some(buffer);
-            Ok(bytes)
+        self.transaction(|session| session.receive_with_progress(Progress::default()))
+    }
+
+    /// Waits for a request between transactions with a longer polling backoff.
+    /// Timeout or cancellation closes out the session through its usual teardown.
+    pub fn receive_idle(
+        &mut self,
+        timeout: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<u8>, SessionError> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(SessionError::InvalidOptions("invalid idle receive timeout"))?;
+        self.transaction_until(deadline, |session| {
+            session.receive_with_progress(Progress::idle(Some(&cancelled)))
         })
+    }
+
+    fn receive_with_progress(&mut self, progress: Progress<'_>) -> Result<Vec<u8>, SessionError> {
+        let limit = self.resources()?.budget.limits().max_message_size;
+        let buffer = match self.resources_mut()?.receive_buffer.take() {
+            Some(buffer) => buffer,
+            None => self.register(zeroed(limit)?, false)?,
+        };
+        let (buffer, length) = self.transfer(buffer, Kind::Receive, 0, 0, limit, progress)?;
+        let mut bytes = zeroed(length)?;
+        bytes.copy_from_slice(&buffer.data()?[..length]);
+        self.resources_mut()?.receive_buffer = Some(buffer);
+        Ok(bytes)
     }
     /// Reserve an export AND both reusable control buffers before accepting a
     /// transfer. Once control buffers are initialized, an admission ResourceLimit
@@ -458,6 +476,7 @@ impl Session {
         address: u64,
         key: u64,
         length: usize,
+        mut progress: Progress<'_>,
     ) -> Result<(RegisteredBuffer, usize), SessionError> {
         let r = self.inner.as_mut().ok_or(SessionError::InvalidState {
             operation: "transfer",
@@ -481,7 +500,6 @@ impl Session {
             operation: "transfer",
             state: "missing deadline",
         })?;
-        let mut progress = Progress::default();
         loop {
             if Instant::now() >= deadline {
                 return Err(SessionError::Timeout("submit transfer"));
@@ -632,7 +650,7 @@ impl Session {
         handle::try_close(&mut r.eq.handle)?;
         r.domain.try_close()?;
         if let Some(fabric) = r.fabric.as_mut() {
-            if Rc::strong_count(&fabric.inner) == 1 {
+            if Arc::strong_count(&fabric.inner) == 1 {
                 fabric.try_close()?;
             }
         }

@@ -27,15 +27,23 @@ use dragonfly_client::grpc::{
 use dragonfly_client::health::Health;
 use dragonfly_client::proxy::Proxy;
 use dragonfly_client::resource::{
-    persistent_cache_task::PersistentCacheTask, persistent_task::PersistentTask, task::Task,
+    persistent_cache_task::PersistentCacheTask, persistent_task::PersistentTask, piece::Piece,
+    task::Task,
 };
 use dragonfly_client::stats::Stats;
 use dragonfly_client::terminal;
 use dragonfly_client::tracing::init_tracing;
 use dragonfly_client_backend::BackendFactory;
-use dragonfly_client_config::{dfdaemon, VersionValueParser};
+use dragonfly_client_config::{
+    dfdaemon::{self, RdmaMode},
+    VersionValueParser,
+};
 use dragonfly_client_metric::Metrics;
-use dragonfly_client_storage::{server::quic::QUICServer, server::tcp::TCPServer, Storage};
+use dragonfly_client_storage::{
+    client::rdma::RdmaClient,
+    server::{quic::QUICServer, rdma::RdmaServer, tcp::TCPServer},
+    Storage,
+};
 use dragonfly_client_util::{
     container::is_running_in_container,
     id_generator::IDGenerator,
@@ -48,7 +56,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::sync::Barrier;
-use tracing::{error, info, Level};
+use tracing::{error, info, warn, Level};
 
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
@@ -252,6 +260,28 @@ async fn main() -> Result<(), anyhow::Error> {
         config.download.back_to_source_bandwidth_limit,
     ));
 
+    let rdma_client = match config.storage.rdma.mode {
+        RdmaMode::Off => None,
+        mode => match RdmaClient::new(&config.storage.rdma).await {
+            Ok(client) => Some(client),
+            Err(err) if mode == RdmaMode::Prefer => {
+                warn!(%err, "RDMA unavailable, using TCP for peer pieces");
+                None
+            }
+            Err(err) => return Err(err.into()),
+        },
+    };
+    let rdma_listen_addr = rdma_client.as_ref().and(config.storage.rdma.listen_addr);
+    let piece = Arc::new(Piece::new(
+        config.clone(),
+        storage.clone(),
+        backend_factory.clone(),
+        download_bandwidth_limiter,
+        prefetch_bandwidth_limiter,
+        back_to_source_bandwidth_limiter,
+        rdma_client,
+    )?);
+
     // Initialize task manager.
     let task = Task::new(
         config.clone(),
@@ -259,9 +289,7 @@ async fn main() -> Result<(), anyhow::Error> {
         storage.clone(),
         scheduler_client.clone(),
         backend_factory.clone(),
-        download_bandwidth_limiter.clone(),
-        prefetch_bandwidth_limiter.clone(),
-        back_to_source_bandwidth_limiter.clone(),
+        piece.clone(),
         shutdown.clone(),
         shutdown_complete_tx.clone(),
     )?;
@@ -274,9 +302,7 @@ async fn main() -> Result<(), anyhow::Error> {
         storage.clone(),
         scheduler_client.clone(),
         backend_factory.clone(),
-        download_bandwidth_limiter.clone(),
-        prefetch_bandwidth_limiter.clone(),
-        back_to_source_bandwidth_limiter.clone(),
+        piece.clone(),
         shutdown.clone(),
         shutdown_complete_tx.clone(),
     )?;
@@ -288,10 +314,7 @@ async fn main() -> Result<(), anyhow::Error> {
         id_generator.clone(),
         storage.clone(),
         scheduler_client.clone(),
-        backend_factory.clone(),
-        download_bandwidth_limiter.clone(),
-        prefetch_bandwidth_limiter.clone(),
-        back_to_source_bandwidth_limiter.clone(),
+        piece,
         shutdown.clone(),
         shutdown_complete_tx.clone(),
     )?;
@@ -379,10 +402,33 @@ async fn main() -> Result<(), anyhow::Error> {
         None
     };
 
+    let rdma_addr = if let Some(addr) = rdma_listen_addr {
+        match RdmaServer::start(
+            &config.storage.rdma,
+            addr,
+            storage.clone(),
+            upload_bandwidth_limiter.clone(),
+            shutdown.clone(),
+            shutdown_complete_tx.clone(),
+        )
+        .await
+        {
+            Ok(addr) => Some(addr),
+            Err(err) if config.storage.rdma.mode == RdmaMode::Prefer => {
+                warn!(%err, "RDMA storage server unavailable");
+                None
+            }
+            Err(err) => return Err(err.into()),
+        }
+    } else {
+        None
+    };
+
     // Initialize upload grpc server.
     let mut dfdaemon_upload_grpc = DfdaemonUploadServer::new(
         config.clone(),
         SocketAddr::new(config.upload.server.ip.unwrap(), config.upload.server.port),
+        rdma_addr,
         task.clone(),
         persistent_task.clone(),
         persistent_cache_task.clone(),

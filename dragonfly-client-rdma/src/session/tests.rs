@@ -43,6 +43,46 @@ fn region_bytes(region: RemoteRegion) -> Vec<u8> {
     ]
     .concat()
 }
+
+#[test]
+fn accepted_workers_progress_independently_and_release_the_shared_fabric() {
+    let options = options();
+    let server_options = options.clone();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let budget = ResourceBudget::new(server_options.limits.clone()).unwrap();
+        let mut listener = Listener::bind_native(&server_options, budget.clone()).unwrap();
+        ready_tx.send(()).unwrap();
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                listener
+                    .accept_and_spawn(Duration::from_secs(5), |mut session| {
+                        let request = session
+                            .receive_idle(Duration::from_secs(5), || false)
+                            .unwrap();
+                        session.send(&request).unwrap();
+                        session.try_close().unwrap();
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        listener.try_close().unwrap();
+        assert_eq!(budget.usage().sessions, 0);
+        assert_eq!(budget.usage().registered_bytes, 0);
+    });
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let budget = ResourceBudget::new(options.limits.clone()).unwrap();
+    let mut first = connect(&options, budget.clone());
+    let mut second = connect(&options, budget);
+    second.send(b"second").unwrap();
+    assert_eq!(second.receive().unwrap(), b"second");
+    first.send(b"first").unwrap();
+    assert_eq!(first.receive().unwrap(), b"first");
+    server.join().unwrap();
+}
 fn decode_region(bytes: &[u8]) -> RemoteRegion {
     assert_eq!(bytes.len(), 24);
     RemoteRegion {

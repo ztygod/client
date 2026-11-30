@@ -94,7 +94,7 @@ pub enum SessionError {
     },
     #[error("allocation of {bytes} bytes failed")]
     Allocation { bytes: usize },
-    #[error("RDMA read cancelled after draining submitted operations")]
+    #[error("RDMA operation cancelled")]
     Cancelled,
     #[error("RDMA worker stopped")]
     WorkerStopped,
@@ -143,7 +143,7 @@ pub(crate) fn check_diagnostic(
     let bytes: Vec<u8> = diagnostic
         .iter()
         .take_while(|v| **v != 0)
-        .map(|v| *v as u8)
+        .map(|v| v.to_ne_bytes()[0])
         .collect();
     if !bytes.is_empty() {
         error.message = String::from_utf8_lossy(&bytes).into_owned();

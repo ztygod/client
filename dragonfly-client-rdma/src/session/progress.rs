@@ -19,10 +19,20 @@ use crate::SessionError;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
-pub(super) struct Progress {
+pub(super) struct Progress<'a> {
     idle: u32,
+    background: bool,
+    cancelled: Option<&'a dyn Fn() -> bool>,
 }
-impl Progress {
+impl<'a> Progress<'a> {
+    pub(super) fn idle(cancelled: Option<&'a dyn Fn() -> bool>) -> Self {
+        Self {
+            idle: 0,
+            background: true,
+            cancelled,
+        }
+    }
+
     pub(super) fn wait(
         &mut self,
         deadline: Instant,
@@ -32,12 +42,16 @@ impl Progress {
         if now >= deadline {
             return Err(SessionError::Timeout(operation));
         }
+        if self.cancelled.is_some_and(|cancelled| cancelled()) {
+            return Err(SessionError::Cancelled);
+        }
         self.idle = self.idle.saturating_add(1);
         match self.idle {
             1..=16 => std::hint::spin_loop(),
             17..=32 => std::thread::yield_now(),
             _ => {
-                let micros = (1u64 << (self.idle - 33).min(6)).min(50);
+                let cap = if self.background { 1000 } else { 50 };
+                let micros = (1u64 << (self.idle - 33).min(10)).min(cap);
                 std::thread::sleep(Duration::from_micros(micros).min(deadline - now));
             }
         }
@@ -59,5 +73,14 @@ mod tests {
             .wait(Instant::now() + Duration::from_secs(1), "poll")
             .unwrap();
         assert_eq!(progress.idle, u32::MAX);
+    }
+
+    #[test]
+    fn idle_wait_observes_cancellation() {
+        let mut progress = Progress::idle(Some(&|| true));
+        assert!(matches!(
+            progress.wait(Instant::now() + Duration::from_secs(1), "poll"),
+            Err(SessionError::Cancelled)
+        ));
     }
 }

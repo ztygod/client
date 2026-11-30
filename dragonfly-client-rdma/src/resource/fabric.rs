@@ -25,7 +25,7 @@ use crate::{
 };
 use crate::{CompletionQueue, CqOptions, RdmaCapability, ResourceError};
 #[cfg(all(target_os = "linux", feature = "rdma"))]
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// An owned fabric. Open domains keep the underlying fabric alive.
 pub struct Fabric {
@@ -149,7 +149,7 @@ pub(crate) fn domain_from_info(
     let raw = fabric.inner.as_ptr()?;
     let raw_info = info.as_ptr();
     let inner = Handle::create(
-        Some(Rc::clone(&fabric.inner)),
+        Some(Arc::clone(&fabric.inner)),
         Some(info),
         NATIVE,
         "Domain",
@@ -170,7 +170,7 @@ pub(super) fn open_domain(fabric: &Fabric) -> Result<Domain, ResourceError> {
         .as_ptr();
     let api = fabric.inner.api;
     let inner = Handle::create(
-        Some(Rc::clone(&fabric.inner)),
+        Some(Arc::clone(&fabric.inner)),
         None,
         api,
         "Domain",

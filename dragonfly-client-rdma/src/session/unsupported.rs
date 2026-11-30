@@ -49,6 +49,13 @@ impl Listener {
     pub fn accept(&mut self) -> Result<Session, SessionError> {
         Err(unavailable())
     }
+    pub fn accept_and_spawn(
+        &mut self,
+        _: Duration,
+        _: impl FnOnce(Session) + Send + 'static,
+    ) -> Result<std::thread::JoinHandle<()>, SessionError> {
+        Err(unavailable())
+    }
     pub fn try_close(&mut self) -> Result<(), SessionError> {
         Err(unavailable())
     }
@@ -81,6 +88,13 @@ impl Session {
         Err(unavailable())
     }
     pub fn receive(&mut self) -> Result<Vec<u8>, SessionError> {
+        Err(unavailable())
+    }
+    pub fn receive_idle(
+        &mut self,
+        _: Duration,
+        _: impl Fn() -> bool,
+    ) -> Result<Vec<u8>, SessionError> {
         Err(unavailable())
     }
     pub fn export(&mut self, _: Vec<u8>) -> Result<RemoteRegion, SessionError> {

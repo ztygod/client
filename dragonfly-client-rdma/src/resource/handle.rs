@@ -19,7 +19,7 @@ use crate::ffi::SelectedInfo;
 use crate::ResourceError;
 use std::ffi::{c_int, c_void};
 use std::ptr::{self, NonNull};
-use std::rc::Rc;
+use std::sync::Arc;
 
 type OpenFabric = unsafe extern "C" fn(*const c_void, *mut *mut c_void) -> c_int;
 type OpenDomain = unsafe extern "C" fn(*mut c_void, *const c_void, *mut *mut c_void) -> c_int;
@@ -42,7 +42,7 @@ pub(super) const NATIVE: Api = Api {
     close: d7y_rdma_close,
 };
 
-pub(crate) type OwnedHandle = Rc<Handle>;
+pub(crate) type OwnedHandle = Arc<Handle>;
 
 /// No Clone or raw-handle access is exposed to callers. A child owns a strong
 /// parent reference, so even dropping public wrappers in the wrong order is safe.
@@ -93,13 +93,16 @@ impl Handle {
         let raw = NonNull::new(raw).ok_or(crate::ProbeError::InvalidResult(
             "resource creation succeeded without returning a handle",
         ))?;
-        Ok(Rc::new(Self {
+        // Only the fabric reference is shared across threads by accepted sessions.
+        #[allow(clippy::arc_with_non_send_sync)]
+        let handle = Arc::new(Self {
             raw: Some(raw),
             dependencies,
             info,
             api,
             kind,
-        }))
+        });
+        Ok(handle)
     }
 
     pub(crate) fn as_ptr(&self) -> Result<*mut c_void, ResourceError> {
@@ -141,7 +144,7 @@ impl Drop for Handle {
 
 pub(crate) fn try_close(handle: &mut OwnedHandle) -> Result<(), ResourceError> {
     let kind = handle.kind;
-    Rc::get_mut(handle)
+    Arc::get_mut(handle)
         .ok_or(ResourceError::InUse { resource: kind })?
         .close()
 }
@@ -151,7 +154,7 @@ pub(crate) fn fail_close_for_test(handle: &mut OwnedHandle, fail: bool) {
     unsafe extern "C" fn failure(_: *mut c_void) -> c_int {
         -5
     }
-    Rc::get_mut(handle)
+    Arc::get_mut(handle)
         .expect("test handle must be exclusively owned")
         .api
         .close = if fail { failure } else { d7y_rdma_close };
@@ -340,9 +343,9 @@ mod tests {
         let raw_domain = domain.inner.as_ptr().unwrap();
         let mut endpoint = Handle::with_dependencies(
             vec![
-                Rc::clone(&domain.inner),
-                Rc::clone(&tx.inner),
-                Rc::clone(&rx.inner),
+                Arc::clone(&domain.inner),
+                Arc::clone(&tx.inner),
+                Arc::clone(&rx.inner),
             ],
             None,
             FAKE,

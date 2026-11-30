@@ -23,7 +23,7 @@ use crate::ffi::{raw::*, SelectedInfo};
 use crate::SessionError;
 use std::ffi::c_void;
 use std::ptr;
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub(crate) struct EventQueue {
     pub(crate) handle: OwnedHandle,
@@ -39,7 +39,7 @@ impl EventQueue {
     pub(crate) fn open(fabric: &Fabric) -> Result<Self, SessionError> {
         let raw = fabric.inner.as_ptr()?;
         let handle = handle::own(
-            vec![Rc::clone(&fabric.inner)],
+            vec![Arc::clone(&fabric.inner)],
             "EQ",
             "fi_eq_open",
             |out| unsafe { d7y_rdma_eq_open(raw, out) },
@@ -80,7 +80,7 @@ impl PassiveEndpoint {
     ) -> Result<Self, SessionError> {
         let raw = fabric.inner.as_ptr()?;
         let handle = handle::own(
-            vec![Rc::clone(&fabric.inner), Rc::clone(&eq.handle)],
+            vec![Arc::clone(&fabric.inner), Arc::clone(&eq.handle)],
             "PassiveEndpoint",
             "fi_passive_ep",
             |out| unsafe { d7y_rdma_pep_open(raw, info.as_ptr(), out) },
@@ -117,10 +117,10 @@ impl Endpoint {
     ) -> Result<Self, SessionError> {
         let raw = domain.inner.as_ptr()?;
         let dependencies = vec![
-            Rc::clone(&domain.inner),
-            Rc::clone(&eq.handle),
-            Rc::clone(&tx.inner),
-            Rc::clone(&rx.inner),
+            Arc::clone(&domain.inner),
+            Arc::clone(&eq.handle),
+            Arc::clone(&tx.inner),
+            Arc::clone(&rx.inner),
         ];
         let handle = handle::own(dependencies, "Endpoint", "fi_endpoint", |out| unsafe {
             d7y_rdma_ep_open(raw, info.as_ptr(), out)

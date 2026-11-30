@@ -32,7 +32,7 @@ use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::fs;
@@ -507,9 +507,7 @@ pub struct Download {
     /// The download server configuration for dfdaemon.
     pub server: DownloadServer,
 
-    /// The protocol that peers use to download piece (e.g., "tcp", "quic").
-    /// When dfdaemon acts as a parent, it announces this protocol so downstream
-    /// peers fetch pieces using it.
+    /// The peer download protocol when RDMA is off ("tcp" or "quic").
     #[serde(default = "default_download_protocol")]
     pub protocol: String,
 
@@ -1025,12 +1023,54 @@ pub enum WritebackMode {
     Off,
 }
 
+/// Selects RDMA for peer downloads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RdmaMode {
+    #[default]
+    Off,
+    Prefer,
+    Require,
+}
+
+/// Configures the libfabric verbs transport on a trusted peer network.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Rdma {
+    /// Enables RDMA for peer downloads and permits serving when listen_addr is set.
+    pub mode: RdmaMode,
+
+    /// The local RDMA address advertised to peer clients after binding.
+    pub listen_addr: Option<SocketAddr>,
+
+    /// Optional libfabric domain for the local RDMA interface.
+    pub domain: Option<String>,
+
+    /// Deadline for an RDMA transfer, including control messages and release.
+    #[serde(with = "humantime_serde")]
+    pub timeout: Duration,
+}
+
+impl Default for Rdma {
+    fn default() -> Self {
+        Self {
+            mode: RdmaMode::Off,
+            listen_addr: None,
+            domain: None,
+            timeout: Duration::from_secs(5),
+        }
+    }
+}
+
 /// The storage configuration for dfdaemon.
 #[derive(Debug, Clone, Validate, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Storage {
     /// The storage server configuration for dfdaemon.
     pub server: StorageServer,
+
+    /// The RDMA transport configuration for peer piece transfers.
+    pub rdma: Rdma,
 
     /// The writeback mode for written piece ranges, default is async.
     #[serde(default)]
@@ -1107,6 +1147,7 @@ impl Default for Storage {
     fn default() -> Self {
         Storage {
             server: StorageServer::default(),
+            rdma: Rdma::default(),
             writeback_mode: WritebackMode::default(),
             dir: crate::default_storage_dir(),
             keep: default_storage_keep(),

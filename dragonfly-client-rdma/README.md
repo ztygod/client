@@ -7,11 +7,10 @@ prove hardware offload, peer reachability, or application protocol compatibility
 
 ## Current status
 
-The transport uses libfabric `fi_send` / `fi_recv` for application control messages
-and one-sided RDMA Read (`fi_read`) for payloads. It is a standalone transport;
-Dragonfly piece serving/downloading, peer capability announcements, automatic
-selection, and piece-level TCP fallback are not yet integrated. Its diagnostic
-messages do not implement the Vortex protocol or establish Vortex wire compatibility.
+dfdaemon uses libfabric `fi_send` / `fi_recv` for control messages and one-sided
+RDMA Read (`fi_read`) for regular, persistent, and persistent-cache piece data.
+The standalone examples exercise the underlying session API with their own
+diagnostic protocol.
 
 Functional testing has been reported on **Mac ARM64 + UTM + Ubuntu 24.04 ARM64 +
 Soft-RoCE (RXE)**. This includes a single-VM two-process test with 16 consecutive
@@ -50,10 +49,54 @@ match is an expected unavailable result, not proof that no RDMA hardware exists.
 An explicit Linux feature build without libfabric development files fails at
 build time; configure `PKG_CONFIG_PATH` for a custom installation.
 
+## Enable RDMA in dfdaemon
+
+Build on Linux with libfabric >= 1.17 and its verbs provider.
+
+```sh
+cargo build --locked --release -p dragonfly-client --bin dfdaemon --features rdma
+```
+
+Configure the RDMA interface on each serving peer. Use a concrete address on
+the trusted peer network. The optional domain is the local libfabric domain.
+
+```yaml
+storage:
+  rdma:
+    mode: prefer
+    listenAddr: "192.168.50.10:65007"
+    domain: mlx5_0
+    timeout: 5s
+```
+
+- `off` is the default and uses `download.protocol`.
+- `prefer` attempts RDMA when the selected parent advertises a compatible
+  endpoint. It uses TCP for peers without the endpoint and retries a transfer
+  or digest failure once over TCP on the same parent. A local storage error
+  propagates through the usual failure path.
+- `require` reports RDMA unavailability or a transfer failure for that parent.
+  The task scheduler still controls parent reselection and source downloads.
+
+Omit `listenAddr` on a download-only RDMA peer. A server advertises its bound
+address using the `dragonfly-rdma-v1-address` initial gRPC metadata on all three
+piece sync RPCs. The version defines the RDMA message format and the verbs
+provider. Upgraded peers can use it with the existing scheduler and API package.
+
+The server reads the file range into a budgeted export buffer. The client places
+completed Read buffers directly into the storage stream. After Read completion
+the client sends the export identity and waits for the server to deregister the
+memory and acknowledge the release. Sessions are reused across pieces, with
+bounds on concurrent sessions and registered memory. Lost connections retain
+their outstanding registrations until the endpoint closes.
+
+The `rdma_download_piece_total` metric has an `outcome` label for success,
+unavailability, transfer fallback, digest fallback, and failure.
+
 ## Transport API
 
 `Listener::bind/accept` and `Session::connect` establish connections. Native
-objects are neither `Send` nor `Sync`; create and use them on one thread.
+objects are neither `Send` nor `Sync`. Use `Listener::accept_and_spawn` to
+hand a newly accepted session to its own worker thread.
 
 - `send` and `receive` exchange bounded application control messages.
 - `export` registers immutable bytes and returns `RemoteRegion` metadata.
@@ -406,13 +449,9 @@ Ownership tests inject allocation/close failures. These tests need the TCP
 provider and an interface advertising remote communication, but no RDMA hardware.
 The software provider is private to tests and is rejected by public constructors.
 
-Dragonfly capability announcements, peer selection, Storage adapters, piece-level
-TCP fallback and Prometheus integration remain application work. The current
-`dragonfly-api` usage only carries TCP/QUIC address information; a versioned RDMA
-capability advertisement must be agreed before automatic selection is connected.
-Native software-provider validation does not establish real verbs hardware support
-or performance benefits. Target Linux/RoCEv2/InfiniBand validation and TCP/RDMA
-benchmarks remain required.
+The native software-provider tests exercise resource ownership and session
+behavior. Real verbs hardware support and performance require target
+Linux/RoCEv2/InfiniBand validation and TCP/RDMA benchmarks.
 
 ## Source layout
 

@@ -56,7 +56,6 @@ use dragonfly_client_metric::{
 };
 use dragonfly_client_storage::{metadata, Storage};
 use dragonfly_client_util::{http::headermap_to_hashmap, id_generator::IDGenerator, shutdown};
-use leaky_bucket::RateLimiter;
 use reqwest::header::HeaderMap;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -111,9 +110,7 @@ impl PersistentTask {
         storage: Arc<Storage>,
         scheduler_client: Arc<SchedulerClient>,
         backend_factory: Arc<BackendFactory>,
-        download_bandwidth_limiter: Arc<RateLimiter>,
-        prefetch_bandwidth_limiter: Arc<RateLimiter>,
-        back_to_source_bandwidth_limiter: Arc<RateLimiter>,
+        piece: Arc<piece::Piece>,
         shutdown: shutdown::Shutdown,
         shutdown_complete_tx: mpsc::UnboundedSender<()>,
     ) -> ClientResult<Self> {
@@ -123,14 +120,7 @@ impl PersistentTask {
             storage: storage.clone(),
             backend_factory: backend_factory.clone(),
             scheduler_client,
-            piece: Arc::new(piece::Piece::new(
-                config.clone(),
-                storage.clone(),
-                backend_factory.clone(),
-                download_bandwidth_limiter,
-                prefetch_bandwidth_limiter,
-                back_to_source_bandwidth_limiter,
-            )?),
+            piece,
             parent_selector: Arc::new(PersistentParentSelector::new(
                 config.clone(),
                 id_generator.clone(),
@@ -1996,6 +1986,7 @@ impl PersistentTask {
                     download_ip: None,
                     download_tcp_port: None,
                     download_quic_port: None,
+                    download_rdma_addr: None,
                 })
                 .collect(),
         )
@@ -2036,7 +2027,6 @@ impl PersistentTask {
                 in_stream_tx: Sender<AnnouncePersistentPeerRequest>,
                 interrupt: Arc<AtomicBool>,
                 finished_pieces: Arc<Mutex<Vec<metadata::Piece>>>,
-                protocol: String,
                 parent_selector: Arc<PersistentParentSelector>,
             ) -> ClientResult<metadata::Piece> {
                 let piece_id = piece_manager.id(task_id.as_str(), number);
@@ -2207,8 +2197,8 @@ impl PersistentTask {
                     });
 
                 info!(
-                    "finished persistent piece {} from parent {:?} using protocol {}",
-                    piece_id, metadata.parent_id, protocol,
+                    "finished persistent piece {} from parent {:?}",
+                    piece_id, metadata.parent_id,
                 );
 
                 let mut finished_pieces = finished_pieces.lock().await;
@@ -2225,7 +2215,6 @@ impl PersistentTask {
             let in_stream_tx = in_stream_tx.clone();
             let interrupt = interrupt.clone();
             let finished_pieces = finished_pieces.clone();
-            let protocol = self.config.download.protocol.clone();
             let parent_selector = self.parent_selector.clone();
             let permit = semaphore.clone().acquire_owned().await.unwrap();
             join_set.spawn(
@@ -2245,7 +2234,6 @@ impl PersistentTask {
                         in_stream_tx,
                         interrupt,
                         finished_pieces,
-                        protocol,
                         parent_selector,
                     )
                     .await

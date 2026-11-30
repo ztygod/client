@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-use crate::grpc::dfdaemon_upload::DfdaemonUploadClient;
+use crate::grpc::dfdaemon_upload::{DfdaemonUploadClient, RDMA_V1_ADDRESS};
 use dashmap::DashMap;
 use dragonfly_api::common::v2::Host;
 use dragonfly_api::dfdaemon::v2::{
@@ -24,7 +24,7 @@ use dragonfly_client_config::dfdaemon::Config;
 use dragonfly_client_core::{Error, Result};
 use dragonfly_client_storage::metadata;
 use dragonfly_client_util::net::format_url;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -63,6 +63,17 @@ fn send_piece_after_timeout(
     );
 }
 
+fn rdma_address<T>(response: &tonic::Response<T>) -> Option<SocketAddr> {
+    let addr: SocketAddr = response
+        .metadata()
+        .get(RDMA_V1_ADDRESS)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()?;
+    (addr.port() != 0 && !addr.ip().is_unspecified()).then_some(addr)
+}
+
 /// The parent peer collected from the parent.
 #[derive(Clone, Debug, Default)]
 pub struct CollectedParent {
@@ -72,8 +83,7 @@ pub struct CollectedParent {
     /// The host of the parent.
     pub host: Option<Host>,
 
-    // IP is used to indicate the IP address of the peer. If protocol is rdma,
-    // the IP is used to exchange the queue pair endpoint of IBVerbs.
+    /// The IP address of the TCP and QUIC storage servers.
     pub download_ip: Option<String>,
 
     // TCP port is used to indicate the tcp server port of the peer.
@@ -81,6 +91,9 @@ pub struct CollectedParent {
 
     // QUIC port is used to indicate the quic server port of the peer.
     pub download_quic_port: Option<i32>,
+
+    /// The peer's advertised Vortex RDMA v1 storage endpoint.
+    pub download_rdma_addr: Option<SocketAddr>,
 }
 
 /// The piece collected from a peer.
@@ -272,6 +285,8 @@ impl PieceCollector {
                     .inspect_err(|err| {
                         error!("sync pieces from parent {} failed: {}", parent.id, err);
                     })?;
+
+                parent.download_rdma_addr = rdma_address(&response);
 
                 // If the response repeating timeout exceeds the piece download timeout, the stream will return error.
                 let out_stream = response.into_inner().timeout(collected_piece_timeout);
@@ -577,6 +592,8 @@ impl PersistentPieceCollector {
                             parent.id, err
                         );
                     })?;
+
+                parent.download_rdma_addr = rdma_address(&response);
 
                 // If the response repeating timeout exceeds the piece download timeout, the stream will return error.
                 let out_stream = response.into_inner().timeout(collected_piece_timeout);
@@ -888,6 +905,8 @@ impl PersistentCachePieceCollector {
                         );
                     })?;
 
+                parent.download_rdma_addr = rdma_address(&response);
+
                 // If the response repeating timeout exceeds the piece download timeout, the stream will return error.
                 let out_stream = response.into_inner().timeout(collected_piece_timeout);
                 tokio::pin!(out_stream);
@@ -1019,5 +1038,36 @@ impl PersistentCachePieceCollector {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tonic::metadata::MetadataValue;
+
+    #[test]
+    fn rdma_address_accepts_only_a_usable_endpoint_at_the_supported_version() {
+        let cases = [
+            ("dragonfly-rdma-v2-address", "192.0.2.1:65007", None),
+            (RDMA_V1_ADDRESS, "192.0.2.1:65007", Some("192.0.2.1:65007")),
+            (
+                RDMA_V1_ADDRESS,
+                "[2001:db8::1]:65007",
+                Some("[2001:db8::1]:65007"),
+            ),
+            (RDMA_V1_ADDRESS, "0.0.0.0:65007", None),
+            (RDMA_V1_ADDRESS, "192.0.2.1:0", None),
+        ];
+        for (key, value, expected) in cases {
+            let mut response = tonic::Response::new(());
+            response
+                .metadata_mut()
+                .insert(key, MetadataValue::from_static(value));
+            assert_eq!(
+                rdma_address(&response),
+                expected.map(|addr| addr.parse().unwrap())
+            );
+        }
     }
 }
