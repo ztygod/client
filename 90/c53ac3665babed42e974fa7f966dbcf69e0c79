@@ -1,0 +1,123 @@
+dragonfly-client-rdma/src/resource/fabric.rs
+  s_56670d5a12e3f8::t_fa69f07e8e828d 28,152,173
+dragonfly-client/src/resource/persistent_task.rs
+  s_56670d5a12e3f8::t_766b58d6da7300 113,123,1989,2200-2201
+dragonfly-client-storage/src/client/rdma.rs
+  s_56670d5a12e3f8::t_97198e352eec7c 89,91-94
+  s_56670d5a12e3f8::t_663c24231f3501 22-24,70-73,98-100,102-103,107-110,118-126,166-170,192-204,206-217,219-220,222-225
+  s_ae06294b38064b::t_d476b6e1340bdc 1,3-16,19,21,28,34,45,58,61,80,104,112,137,159,171,173,228-229
+  s_56670d5a12e3f8::t_0d430c50474e91 2,17-18,20,25-27,29-31,33,35-38,44,47-57,60,62-69,74-79,81-88,90,95-96,105-106,111,113-114,116-117,138,160-162,164-165,172,174-187,189,205,218,226-227
+  s_56670d5a12e3f8::t_f912af67f71944 32,39-43,46,59,97,101,115,127,139-158,163,188,190-191,221
+  s_56670d5a12e3f8::t_d26a3d7dd6ec6c 128-136
+Cargo.toml
+  s_56670d5a12e3f8::t_b7dc0fcaf63960 45
+dragonfly-client-rdma/src/session/connection.rs
+  s_56670d5a12e3f8::t_2470891224a637 319-322
+  s_56670d5a12e3f8::t_fa69f07e8e828d 30,653
+  s_56670d5a12e3f8::t_65779f3f7e507a 301-302,309-318,323,326-338,479
+dragonfly-client-rdma/src/session/listener.rs
+  s_56670d5a12e3f8::t_b380cb16c95b5c 27,39-51,106,156-162,165-168
+  s_56670d5a12e3f8::t_e9ad365602ed57 120-121
+  s_56670d5a12e3f8::t_fa69f07e8e828d 26,131
+  s_56670d5a12e3f8::t_a8735aa84cc461 92-98,163-164,169
+  s_56670d5a12e3f8::t_30bb9fa81dafda 91,170
+dragonfly-client-rdma/README.md
+  s_56670d5a12e3f8::t_29a08350b2a79e 10-13,52-94,98-99,452-454
+dragonfly-client-storage/src/client/mod.rs
+  s_56670d5a12e3f8::t_7d947c8857c47b 18
+dragonfly-client/src/resource/task.rs
+  s_56670d5a12e3f8::t_766b58d6da7300 115,125,1274,1483-1484
+dragonfly-client-rdma/src/error.rs
+  s_56670d5a12e3f8::t_d26a3d7dd6ec6c 146
+  s_56670d5a12e3f8::t_2470891224a637 97
+dragonfly-client-rdma/src/resource/handle.rs
+  s_56670d5a12e3f8::t_fa69f07e8e828d 22,45,96-98,104-105,147,157,346-348
+dragonfly-client-storage/src/rdma.rs
+  s_56670d5a12e3f8::t_e9ad365602ed57 187-262
+  s_ae06294b38064b::t_a9cbbdfef941c8 36,38-40,83,102,108,126
+  s_ae06294b38064b::t_d476b6e1340bdc 1,3-16,33,47,62,69,85,128,131,166,186
+  s_56670d5a12e3f8::t_54c9c6a9a7bba2 2,17-32,34-35,37,41-46,48-61,63-68,70-73,84,86-89,98-101,109,115-122,127,129-130,132-138,141,146-149,156,162-165,167-185
+  s_56670d5a12e3f8::t_663c24231f3501 74-82,90-97,103-107,110-114,123-125,139-140,142-145,150-155,157-161
+dragonfly-client-config/src/dfdaemon.rs
+  s_56670d5a12e3f8::t_97198e352eec7c 510
+  s_56670d5a12e3f8::t_b7dc0fcaf63960 35,1026-1064,1072-1074,1150
+dragonfly-client-rdma/src/session/progress.rs
+  s_56670d5a12e3f8::t_a8735aa84cc461 77-85
+  s_56670d5a12e3f8::t_b380cb16c95b5c 22,24-25,27-35,45-47,53-54
+dragonfly-client-rdma/src/resource/memory.rs
+  s_56670d5a12e3f8::t_fa69f07e8e828d 56
+dragonfly-client-rdma/src/session/unsupported.rs
+  s_56670d5a12e3f8::t_b380cb16c95b5c 52-58,93-99
+dragonfly-client/src/resource/piece.rs
+  s_56670d5a12e3f8::t_766b58d6da7300 23,30-35,78-80,94-104,115,123,431-433,435-436,439-440,749-751,753-754,757-758,1065-1067,1069-1070,1073-1074,1093-1095,1100-1101,1155-1162,1164-1168,1171-1172,1179-1181,1202,1209-1221,1291
+  s_56670d5a12e3f8::t_fbc9252b288801 28,1096-1099,1102-1154,1163,1169-1170,1177,1203-1208
+  s_56670d5a12e3f8::t_5fd1eec4976fc9 1178,1262-1263,1273-1277,1296-1344,1350-1355,1359-1369
+  s_56670d5a12e3f8::t_663c24231f3501 1173-1176,1182-1201,1222-1261
+  s_56670d5a12e3f8::t_7456585c1de3b8 1345-1349,1356-1358
+  s_56670d5a12e3f8::t_87680370f37d8c 29,1370
+dragonfly-client/src/grpc/dfdaemon_upload.rs
+  s_56670d5a12e3f8::t_663c24231f3501 267-270
+  s_56670d5a12e3f8::t_954ba51e3e808e 85-87,105-107,137,149,164,241-243,263-266,271-276,1148,1939,2533
+dragonfly-client-storage/src/lib.rs
+  s_56670d5a12e3f8::t_7d947c8857c47b 53
+dragonfly-client/src/bin/dfdaemon/main.rs
+  s_56670d5a12e3f8::t_663c24231f3501 30-31,37-40,42-46,59,263-284,292,305,317,405-426,431
+dragonfly-client-rdma/src/resource/completion.rs
+  s_56670d5a12e3f8::t_fa69f07e8e828d 26,175
+dragonfly-client-storage/Cargo.toml
+  s_56670d5a12e3f8::t_b7dc0fcaf63960 12-14,19,38
+dragonfly-client-rdma/src/resource/endpoint.rs
+  s_56670d5a12e3f8::t_fa69f07e8e828d 26,42,83,120-123
+dragonfly-client-storage/src/server/rdma.rs
+  s_ae06294b38064b::t_f9dbcb0f6fb25b 1,3-16,23,29-30,34,43,49,113-114,118,132-133,136,152-153,168,170,291
+  s_56670d5a12e3f8::t_a8735aa84cc461 109
+  s_56670d5a12e3f8::t_663c24231f3501 39-42,66-68,71-75,79,105-106,120-122,126,146-148,181-184,188-190,194-198,200-203,210-216,224-227,275-280,284-288
+  s_ae06294b38064b::t_a9cbbdfef941c8 27,52,57,60,69,108,110,115,169,289-290
+  s_56670d5a12e3f8::t_faeb274feefd46 83-85
+  s_56670d5a12e3f8::t_19a512e6ee0b15 2,17-22,24-26,28,31-33,35-38,44-48,50-51,53-56,58-59,61-65,70,76-78,80-82,86-104,107,111-112,116-117,119,123-125,127-131,134-135,137-145,149-151,154-167,171-180,185-187,191-193,199,204-209,217-223,228-274,281-283
+dragonfly-client/src/resource/piece_collector.rs
+  s_56670d5a12e3f8::t_954ba51e3e808e 17,27,66,74-76,86,94-96,289,596,908
+  s_56670d5a12e3f8::t_457eb55df3626a 290,597,909
+  s_56670d5a12e3f8::t_7456585c1de3b8 1043-1073
+  s_56670d5a12e3f8::t_663c24231f3501 67-73
+dragonfly-client/Cargo.toml
+  s_56670d5a12e3f8::t_b7dc0fcaf63960 33-35
+dragonfly-client-storage/src/server/mod.rs
+  s_56670d5a12e3f8::t_7d947c8857c47b 18
+dragonfly-client/src/resource/persistent_cache_task.rs
+  s_56670d5a12e3f8::t_766b58d6da7300 97,106,1144,1354-1355
+dragonfly-client-core/src/error/mod.rs
+  s_56670d5a12e3f8::t_7d947c8857c47b 33-36
+dragonfly-client-metric/src/lib.rs
+  s_56670d5a12e3f8::t_3ad32291e37ac2 233-235,242-246,687-690,811,1119-1120
+  s_56670d5a12e3f8::t_fbc9252b288801 236-241,1121-1123
+  s_56670d5a12e3f8::t_d5025b59f649a2 1124-1125
+dragonfly-client-rdma/src/session/tests.rs
+  s_56670d5a12e3f8::t_994293e807bf10 46-85
+Cargo.lock
+  s_56670d5a12e3f8::t_a38f3c5565346f 1552,1557
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "90c53ac3665babed42e974fa7f966dbcf69e0c79",
+  "prompts": {},
+  "sessions": {
+    "s_56670d5a12e3f8": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a22a79-48ae-7533-94c0-3f8a2bedd4fc",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "ztygod <2739022972@qq.com>"
+    },
+    "s_ae06294b38064b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a19b4b-2eee-7792-ae68-1c0d6d0cb5e7",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "ztygod <2739022972@qq.com>"
+    }
+  }
+}
