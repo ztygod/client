@@ -1049,6 +1049,13 @@ pub struct Rdma {
     /// Deadline for an RDMA transfer, including control messages and release.
     #[serde(with = "humantime_serde")]
     pub timeout: Duration,
+
+    /// Maximum live sessions in each transfer direction.
+    pub max_sessions: u16,
+
+    /// Registered and reserved memory budget in each transfer direction.
+    #[serde(with = "bytesize_serde")]
+    pub max_registered_bytes: ByteSize,
 }
 
 impl Default for Rdma {
@@ -1058,6 +1065,8 @@ impl Default for Rdma {
             listen_addr: None,
             domain: None,
             timeout: Duration::from_secs(5),
+            max_sessions: 32,
+            max_registered_bytes: ByteSize::mib(256),
         }
     }
 }
@@ -2494,6 +2503,22 @@ mod tests {
             let storage: Storage = serde_json::from_str(json).unwrap();
             expect(&storage);
         }
+    }
+
+    #[test]
+    fn rdma_deserializes_resource_limits_and_keeps_opt_in_defaults() {
+        let config: Rdma = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.mode, RdmaMode::Off);
+        assert_eq!(config.max_sessions, 32);
+        assert_eq!(config.max_registered_bytes, ByteSize::mib(256));
+
+        let config: Rdma = serde_json::from_str(
+            r#"{"mode":"require","maxSessions":24,"maxRegisteredBytes":"768MiB"}"#,
+        )
+        .unwrap();
+        assert_eq!(config.mode, RdmaMode::Require);
+        assert_eq!(config.max_sessions, 24);
+        assert_eq!(config.max_registered_bytes, ByteSize::mib(768));
     }
 
     #[test]

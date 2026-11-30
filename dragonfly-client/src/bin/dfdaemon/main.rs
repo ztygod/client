@@ -38,7 +38,7 @@ use dragonfly_client_config::{
     dfdaemon::{self, RdmaMode},
     VersionValueParser,
 };
-use dragonfly_client_metric::Metrics;
+use dragonfly_client_metric::{register_rdma_resources, Metrics};
 use dragonfly_client_storage::{
     client::rdma::RdmaClient,
     server::{quic::QUICServer, rdma::RdmaServer, tcp::TCPServer},
@@ -272,6 +272,7 @@ async fn main() -> Result<(), anyhow::Error> {
         },
     };
     let rdma_listen_addr = rdma_client.as_ref().and(config.storage.rdma.listen_addr);
+    let rdma_download_budget = rdma_client.as_ref().map(RdmaClient::resource_budget);
     let piece = Arc::new(Piece::new(
         config.clone(),
         storage.clone(),
@@ -402,7 +403,7 @@ async fn main() -> Result<(), anyhow::Error> {
         None
     };
 
-    let rdma_addr = if let Some(addr) = rdma_listen_addr {
+    let (rdma_addr, rdma_upload_budget) = if let Some(addr) = rdma_listen_addr {
         match RdmaServer::start(
             &config.storage.rdma,
             addr,
@@ -413,16 +414,18 @@ async fn main() -> Result<(), anyhow::Error> {
         )
         .await
         {
-            Ok(addr) => Some(addr),
+            Ok(budget) => (Some(addr), Some(budget)),
             Err(err) if config.storage.rdma.mode == RdmaMode::Prefer => {
                 warn!(%err, "RDMA storage server unavailable");
-                None
+                (None, None)
             }
             Err(err) => return Err(err.into()),
         }
     } else {
-        None
+        (None, None)
     };
+
+    register_rdma_resources(rdma_download_budget, rdma_upload_budget)?;
 
     // Initialize upload grpc server.
     let mut dfdaemon_upload_grpc = DfdaemonUploadServer::new(

@@ -17,6 +17,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "probe.h"
+#include "compat.h"
 
 #include <rdma/fabric.h>
 #include <stdlib.h>
@@ -42,7 +43,7 @@ int d7y_rdma_probe(const char *provider, const char *domain, void **result)
     /* Discover requirements, as fi_info does, without claiming to satisfy them. */
     hints->mode = UINT64_MAX;
     hints->domain_attr->mode = UINT64_MAX;
-    hints->domain_attr->mr_mode = ~(FI_MR_BASIC | FI_MR_SCALABLE);
+    hints->domain_attr->mr_mode = ~(D7Y_FI_MR_BASIC | D7Y_FI_MR_SCALABLE);
 
     hints->fabric_attr->prov_name = strdup(provider);
     if (!hints->fabric_attr->prov_name) {

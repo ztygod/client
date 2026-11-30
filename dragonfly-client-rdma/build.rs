@@ -24,6 +24,7 @@ fn main() {
     // Rust calls these five shim modules through FFI. Rebuild when their C
     // sources or headers change.
     const SHIM_FILES: [&str; 5] = ["probe", "resource", "endpoint", "memory", "transfer"];
+    println!("cargo:rerun-if-changed=c/compat.h");
     for name in SHIM_FILES {
         println!("cargo:rerun-if-changed=c/{name}.c");
         println!("cargo:rerun-if-changed=c/{name}.h");

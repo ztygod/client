@@ -19,10 +19,9 @@ cleanup, plus a separate cross-VM RDMA transfer test. Physical RoCE/InfiniBand N
 validation and TCP/RDMA performance comparisons remain pending.
 
 See [Validation record](VALIDATION.md) for the reported test scope, evidence still
-to archive, and remaining acceptance work. The
-[design coordination comment](https://github.com/dragonflyoss/client/issues/1926#issuecomment-6948343423)
-asks maintainers to confirm Vortex adaptation, capability discovery and RFC
-coordination; it is not a record of design approval.
+to archive, and remaining acceptance work. The [protocol draft](PROTOCOL.md) records the
+message format and design decisions under review in
+[client#2193](https://github.com/dragonflyoss/client/issues/2193).
 
 ## Build and probe
 
@@ -67,13 +66,15 @@ storage:
     listenAddr: "192.168.50.10:65007"
     domain: mlx5_0
     timeout: 5s
+    maxSessions: 32
+    maxRegisteredBytes: 256MiB
 ```
 
 - `off` is the default and uses `download.protocol`.
 - `prefer` attempts RDMA when the selected parent advertises a compatible
-  endpoint. It uses TCP for peers without the endpoint and retries a transfer
-  or digest failure once over TCP on the same parent. A local storage error
-  propagates through the usual failure path.
+  endpoint. Peers without RDMA use their advertised TCP storage address. A
+  transfer or digest failure retries once over TCP on the same parent. Local
+  storage errors propagate through the usual failure path.
 - `require` reports RDMA unavailability or a transfer failure for that parent.
   The task scheduler still controls parent reselection and source downloads.
 
@@ -89,8 +90,18 @@ memory and acknowledge the release. Sessions are reused across pieces, with
 bounds on concurrent sessions and registered memory. Lost connections retain
 their outstanding registrations until the endpoint closes.
 
+The session and registered-byte limits apply separately to uploads and downloads.
+The registered-byte budget includes control buffers and completed Read leases.
+Set a budget with room for payloads and control buffers before raising concurrency.
+
 The `rdma_download_piece_total` metric has an `outcome` label for success,
-unavailability, transfer fallback, digest fallback, and failure.
+unavailability, transfer fallback, digest fallback, and failure. The
+`rdma_sessions`, `rdma_registered_bytes`, `rdma_registered_regions`,
+`rdma_cached_export_bytes` and `rdma_cleanup_failures` gauges report resource
+usage by `direction` during metrics scrapes.
+
+The [acceptance and benchmarking procedure](VALIDATION.md#storage-piece-benchmark)
+contains the reproducible TCP/RDMA matrix and full-daemon reference case.
 
 ## Transport API
 

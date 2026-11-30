@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+mod rdma;
+pub use rdma::register_rdma_resources;
+
 use bytes::Bytes;
 use dragonfly_api::common::v2::{Range, TrafficType};
 use dragonfly_client_config::{

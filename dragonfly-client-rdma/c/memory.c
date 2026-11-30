@@ -15,6 +15,7 @@
  */
 
 #include "memory.h"
+#include "compat.h"
 #include <rdma/fabric.h>
 #include <rdma/fi_domain.h>
 
@@ -39,5 +40,5 @@ uint64_t d7y_rdma_mr_key(void *mr)
 }
 uint64_t d7y_rdma_mr_address(uint64_t mode, const void *data)
 {
-    return (mode & (FI_MR_VIRT_ADDR | FI_MR_BASIC)) ? (uint64_t)(uintptr_t)data : 0;
+    return (mode & (FI_MR_VIRT_ADDR | D7Y_FI_MR_BASIC)) ? (uint64_t)(uintptr_t)data : 0;
 }

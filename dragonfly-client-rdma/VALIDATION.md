@@ -1,10 +1,44 @@
 # RDMA validation record
 
+The [OSPP project page](https://summer.ospp.ac.cn/org/prodetail/2672e0087?lang=zh&list=pro)
+lists RISC-V64 and calls for a real RoCE or InfiniBand configuration and a
+same-condition TCP/RDMA comparison.
+
+## Verified on 2026-11-30
+
+This run used the working tree based on `90c53ac`, including the validation
+and resource-limit changes documented here.
+
+| Environment | Result |
+| --- | --- |
+| RISC-V64 Linux GNU, Rust 1.88, Zig 0.15.1 and Debian libfabric 2.1.0 | The RDMA diagnostics and library test binary cross-compiled and linked. The capability example is a RISC-V64 ELF executable linked to `libfabric.so.1`. |
+| QEMU RISC-V64 7.2.22 user mode in an ARM64 Linux container | The capability example reported unavailable verbs hardware as expected. All 48 native RDMA crate tests passed, including the libfabric TCP software-provider runs. |
+| Linux ARM64, libfabric 1.17.0 | The five C shim sources passed GCC syntax checking with warnings treated as errors. |
+| macOS ARM64 loopback | The Storage benchmark completed 24 TCP smoke trials using the four piece sizes, concurrency 1 and 2, and three repeats. All requested pieces passed Storage verification and all 24 CSV rows were present. |
+
+The emulator validates the RISC-V64 userspace ABI, shared-library loading and
+software-provider behavior. The physical verbs cases and real performance
+matrix require the deployment environment described below.
+
+The full `dfdaemon` RISC-V64 build remains blocked by `ring 0.16.20`, which the
+branch base `2d8d1a9` already pulls in through `rcgen 0.12.1` and
+`x509-parser 0.15.1`.
+
+For a native RISC-V64 Linux rerun, install the target distribution's
+`libfabric-dev` and `pkg-config`, then run:
+
+```sh
+cargo build --locked -p dragonfly-client-rdma --features rdma --examples
+cargo test --locked -p dragonfly-client-rdma --features rdma --lib
+```
+
+## Historical prototype report
+
 Recorded on **2026-11-17**. This date records the developer's progress report;
 individual test execution dates were not supplied. The results below are
 developer-reported, not a newly executed test run or a complete raw-log archive.
 
-## Implementation under review
+## Standalone prototype reported on 2026-11-17
 
 The source reviewed for this record is `5cbdaf26c4cbbf138fbe0c404114e3b32429ce78`
 (`feat: finish rdma`). This is a source reference, not confirmation that every
@@ -23,8 +57,8 @@ reported test ran against that exact revision.
   its hardware/provider safety is not established by these reported tests.
 
 See [README](README.md) for API, ownership, build and diagnostic instructions.
-The crate is not yet integrated into Dragonfly's application piece-transfer path.
-The diagnostic wire format does not establish Vortex compatibility.
+This prototype used its own diagnostic wire format. Commit `90c53ac` added the
+application integration described in the [protocol draft](PROTOCOL.md).
 
 ## Reported environment and completed functional tests
 
@@ -74,11 +108,10 @@ an explicitly recorded rerun; example commands in README are not historical logs
 
 ## Remaining validation and acceptance
 
-1. **Application integration and protocol agreement.** Confirm Vortex adaptation
-   or replacement, message semantics, version/old-peer compatibility and capability
-   discovery with maintainers. Then validate ordinary, persistent and
-   persistent-cache pieces through real Storage and the standard download path,
-   including length/bounds/digest checks and complete-attempt TCP fallback.
+1. **Design review.** Review the Vortex adaptation, capability discovery and
+   release rules in [client#2193](https://github.com/dragonflyoss/client/issues/2193).
+   Run the regular, persistent and persistent-cache paths through dfdaemon on
+   the selected verbs deployment.
 2. **Business fault and compatibility tests.** Cover feature/device absence,
    incompatible capabilities, connection failure, transfer interruption, peer exit,
    cancellation, storage errors, late writes, terminal errors after the final data
@@ -101,9 +134,76 @@ an explicitly recorded rerun; example commands in README are not historical logs
    slow consumers, resource pressure and shutdown. Check bounded resource usage
    and distinguish expected caches/held leases from cleanup failures.
 
-Before concurrent benchmarks, account for memory admission: the default shared
-registered/reserved budget is 128 MiB. If each of 32 active requests holds a whole
-piece, 4 MiB pieces already require 128 MiB of payload capacity and 16 MiB pieces
-require 512 MiB, before control buffers and other retained allocations. Record
-budget settings, actual in-flight work, queuing and fallback counts; do not label
-TCP fallback traffic as an RDMA performance result.
+The default dfdaemon budget is 256 MiB in each direction. At 32 concurrent
+requests, 4 MiB pieces take 128 MiB and 16 MiB pieces take 512 MiB before control
+buffers and additional held buffers. For the larger cases, set and record a
+budget with headroom on both hosts.
+
+## Storage piece benchmark
+
+Run the fixture on a Linux uploader and the download matrix on a Linux
+downloader. Use the same uploader, destination filesystem, link, fixture and
+checksum policy for both protocols. The uploader address below is an example
+and must be replaced with the address of its RDMA interface.
+
+```sh
+cargo build --locked --release -p dragonfly-client-storage --features rdma \
+  --example benchmark_peer_pieces
+```
+
+On the uploader, seed the fixture and start both listeners. Use the printed PID
+to sample the uploader with `pidstat -H -u -r -p <PID> 1` into a timestamped log.
+
+```sh
+target/release/examples/benchmark_peer_pieces serve \
+  --tcp-addr 192.0.2.10:65008 --rdma-addr 192.0.2.10:65009 \
+  --work-dir /mnt/benchmark
+```
+
+On the downloader, run the matrix. Both commands use the same sizes and piece
+count by default. If you change either, pass the same value to both commands.
+
+```sh
+target/release/examples/benchmark_peer_pieces run \
+  --tcp-addr 192.0.2.10:65008 --rdma-addr 192.0.2.10:65009 \
+  --work-dir /mnt/benchmark > piece-runs.csv 2> piece-summary.log
+```
+
+The matrix has 72 trials by default. Each download checks the fixture digest
+and uses Storage to verify and persist every piece into a fresh directory.
+Protocol order alternates across repeats. The CSV includes the trial start,
+elapsed time, throughput, per-piece p50 and p95 latency, and downloader CPU
+time. The summary reports mean throughput and population standard deviation.
+Join the uploader CPU and RSS samples against the trial time ranges. Record
+revision, toolchain, provider and domain, system architecture, NIC and
+firmware, link speed and run settings alongside the CSV. The runner fails on a
+transport, checksum or write error, keeping fallback out of the RDMA samples.
+
+The Storage benchmark covers 64 KiB, 1 MiB, 4 MiB and 16 MiB. The current
+`dfget` minimum piece length is 4 MiB. The 64 KiB and 1 MiB results therefore
+describe Storage transport behavior.
+
+## Full-daemon reference and fault cases
+
+Use a source fixture of at least 128 pieces, one scheduler and the same
+uploader and downloader for both modes. Seed each trial's task on the
+uploader, use a fresh task ID on the downloader, and set
+`download.concurrentPieceCount: 32`. For each protocol run the 4 MiB case at
+least three times with `dfget --piece-length 4MiB --disable-back-to-source`.
+Use `storage.rdma.mode: off` plus `download.protocol: tcp` for TCP and
+`storage.rdma.mode: require` for RDMA. Compare the output SHA-256 with the
+fixture, verify that the downloader used the intended peer and archive daemon
+metrics before and after each trial. Record wall time and both peers' CPU
+usage under the same filesystem and cache policy.
+
+| Case | Expected evidence |
+| --- | --- |
+| `prefer` with an older parent | The parent still offers its TCP storage endpoint. The file matches the fixture and the RDMA unavailable outcome increases. |
+| `prefer` with an unreachable RDMA listener | The file matches the fixture, peer TCP serves the retry, and the transfer fallback outcome increases. |
+| Parent exits during an active Read | The incomplete piece is not published as finished. A subsequent successful parent attempt writes from the start of the piece. |
+| `require` with an incompatible endpoint | The selected parent reports an RDMA failure. No TCP fallback is attempted for that piece. |
+| Simultaneous pieces and shutdown | Resource gauges stay within their directional budgets and cleanup failures remain at zero after the traffic stops. |
+
+Run the physical hardware and RISC-V64 runtime cases in the corresponding
+environments. The prototype's RXE results and software provider tests are
+recorded separately from those acceptance runs.

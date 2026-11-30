@@ -16,6 +16,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 #include "endpoint.h"
+#include "compat.h"
 #include <rdma/fabric.h>
 #include <rdma/fi_cm.h>
 #include <rdma/fi_domain.h>
@@ -26,7 +27,7 @@
 #include <string.h>
 
 #define SESSION_CAPS (FI_MSG | FI_RMA | FI_READ | FI_REMOTE_READ | FI_REMOTE_COMM)
-#define SESSION_MODE (FI_CONTEXT | FI_LOCAL_MR | FI_RX_CQ_DATA)
+#define SESSION_MODE (FI_CONTEXT | D7Y_FI_LOCAL_MR | FI_RX_CQ_DATA)
 #define SESSION_MR (FI_MR_LOCAL | FI_MR_VIRT_ADDR | FI_MR_ALLOCATED | FI_MR_PROV_KEY)
 
 int d7y_rdma_session_validate(const void *value)
@@ -39,7 +40,7 @@ int d7y_rdma_session_validate(const void *value)
         (i->tx_attr->mode & ~SESSION_MODE) ||
         (i->rx_attr->mode & ~SESSION_MODE) ||
         (i->domain_attr->mode & ~SESSION_MODE) ||
-        (i->domain_attr->mr_mode & ~(SESSION_MR | FI_MR_BASIC)) ||
+        (i->domain_attr->mr_mode & ~(SESSION_MR | D7Y_FI_MR_BASIC)) ||
         !i->ep_attr->max_msg_size)
         return -FI_ENOSYS;
     return 0;

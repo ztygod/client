@@ -79,7 +79,7 @@ impl RdmaClient {
             return Err(Error::Rdma(reason.to_string()));
         }
 
-        let budget = rdma::budget().map_err(|err| Error::Rdma(err.to_string()))?;
+        let budget = rdma::budget(config).map_err(|err| Error::Rdma(err.to_string()))?;
         let sessions = Arc::new(Mutex::new(Sessions {
             idle: VecDeque::new(),
             retry_at: LruCache::new(FAILED_PEERS_CAPACITY),
@@ -101,6 +101,11 @@ impl RdmaClient {
             slots,
             sessions,
         })
+    }
+
+    /// Returns the shared budget used by the download sessions.
+    pub fn resource_budget(&self) -> ResourceBudget {
+        self.budget.clone()
     }
 
     fn expire_idle(idle: &mut VecDeque<IdleSession>) {

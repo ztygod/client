@@ -417,8 +417,8 @@ where
         // Stage the chunks until they hold buffer_size bytes, the expected
         // length is reached or the stream ends.
         while !eof && batch_size < buffer_size && length < expected_length {
-            match stream.try_next().await? {
-                Some(mut chunk) => {
+            match stream.try_next().await {
+                Ok(Some(mut chunk)) => {
                     if chunk.is_empty() {
                         continue;
                     }
@@ -437,7 +437,14 @@ where
                     batch_size += chunk.len();
                     batch.push(chunk);
                 }
-                None => eof = true,
+                Ok(None) => eof = true,
+                Err(err) => {
+                    // Complete the previous write before a retry can overwrite the range.
+                    if let Some(write) = in_flight.take() {
+                        let _ = write.await;
+                    }
+                    return Err(err.into());
+                }
             }
         }
 
@@ -491,6 +498,7 @@ mod tests {
 
     use super::*;
     use dragonfly_client_util::fs::fd::{FDCache, DEFAULT_FD_CACHE_CAPACITY};
+    use futures::StreamExt;
     use std::fs::OpenOptions;
     use std::io::Cursor;
     use std::path::Path;
@@ -996,6 +1004,41 @@ mod tests {
         assert_eq!(response.length, data.len() as u64);
         assert_eq!(response.hash, crc32fast::hash(data).to_string());
         assert_eq!(tokio::fs::read(&path).await.unwrap(), data);
+    }
+
+    #[test]
+    fn write_range_from_stream_drains_a_queued_write_before_reporting_stream_failure() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("piece");
+            File::create(&path).unwrap();
+            let fd = open_rw(&path);
+            let (release, blocked) = std::sync::mpsc::channel();
+            let (failed, failure) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || blocked.recv().unwrap());
+            let writer = tokio::spawn(async move {
+                let mut chunks = futures::stream::iter([Ok(Bytes::from_static(b"old!"))])
+                    .chain(futures::stream::once(async move {
+                        failed.send(()).unwrap();
+                        Err(io::Error::from(io::ErrorKind::ConnectionReset))
+                    }))
+                    .boxed();
+                write_range_from_stream(fd, 0, 8, 4, &mut chunks).await
+            });
+            failure.await.unwrap();
+            let returned_before_write = writer.is_finished();
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            let result = writer.await.unwrap();
+            assert!(!returned_before_write);
+            assert!(matches!(result, Err(Error::IO(err)) if err.kind() == io::ErrorKind::ConnectionReset));
+            assert_eq!(std::fs::read(path).unwrap(), b"old!");
+        });
     }
 
     #[tokio::test]

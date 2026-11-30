@@ -25,7 +25,7 @@ use dragonfly_client_metric::{
     collect_upload_piece_failure_metrics, collect_upload_piece_finished_metrics,
     collect_upload_piece_started_metrics, collect_upload_piece_traffic_metrics,
 };
-use dragonfly_client_rdma::{Listener, Session, SessionError};
+use dragonfly_client_rdma::{Listener, ResourceBudget, Session, SessionError};
 use dragonfly_client_util::shutdown::Shutdown;
 use leaky_bucket::RateLimiter;
 use std::net::SocketAddr;
@@ -52,7 +52,7 @@ pub struct RdmaServer {
 }
 
 impl RdmaServer {
-    /// Starts the server and returns its address after libfabric begins listening.
+    /// Starts the server and returns its resource budget after libfabric begins listening.
     #[instrument(skip_all, fields(%addr))]
     pub async fn start(
         config: &Rdma,
@@ -61,7 +61,7 @@ impl RdmaServer {
         upload_bandwidth_limiter: Arc<RateLimiter>,
         mut shutdown: Shutdown,
         shutdown_complete: mpsc::UnboundedSender<()>,
-    ) -> Result<SocketAddr> {
+    ) -> Result<ResourceBudget> {
         if addr.ip().is_unspecified() || addr.port() == 0 {
             return Err(Error::Rdma(
                 "listenAddr requires a concrete IP and a nonzero port".into(),
@@ -74,15 +74,15 @@ impl RdmaServer {
             timeout: config.timeout,
         });
         let options = rdma::options(config, addr);
+        let budget = rdma::budget(config).map_err(|err| Error::Rdma(err.to_string()))?;
+        let listener_budget = budget.clone();
         let runtime = Handle::current();
         let stop = CancellationToken::new();
         let stop_on_drop = stop.clone().drop_guard();
         let listener_stop = stop.clone();
         let (ready, listening) = oneshot::channel();
         let mut task = tokio::task::spawn_blocking(move || {
-            let mut listener = match rdma::budget()
-                .and_then(|budget| Listener::bind_with_budget(&options, budget))
-            {
+            let mut listener = match Listener::bind_with_budget(&options, listener_budget) {
                 Ok(listener) => listener,
                 Err(err) => {
                     let _ = ready.send(Err(err));
@@ -136,7 +136,7 @@ impl RdmaServer {
             }
         });
         info!(%addr, "storage RDMA server listening");
-        Ok(addr)
+        Ok(budget)
     }
 
     fn serve(&self, mut session: Session, runtime: &Handle, stop: &CancellationToken) {

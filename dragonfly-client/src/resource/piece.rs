@@ -1121,12 +1121,21 @@ impl Piece {
                 piece.length,
             )
             .await;
+        self.finish_rdma_attempt(&piece, content).await
+    }
+
+    async fn finish_rdma_attempt(
+        &self,
+        piece: &ParentPiece<'_>,
+        content: Result<(PieceContentStream, u64, String)>,
+    ) -> Result<metadata::Piece> {
+        let mode = self.config.storage.rdma.mode;
         let content = match content {
             Ok(content) => content,
             Err(err) if mode == RdmaMode::Prefer => {
                 collect_rdma_download_piece_metrics("fallback_transfer");
                 debug!(parent = %piece.parent.id, %err, "RDMA transfer failed, retrying with TCP");
-                return self.download_socket_piece(&piece, "tcp").await;
+                return self.download_socket_piece(piece, "tcp").await;
             }
             Err(err) => {
                 collect_rdma_download_piece_metrics("failed");
@@ -1134,7 +1143,7 @@ impl Piece {
             }
         };
 
-        match self.write_parent_piece(&piece, content).await {
+        match self.write_parent_piece(piece, content).await {
             Ok(metadata) => {
                 collect_rdma_download_piece_metrics("success");
                 debug!(parent = %piece.parent.id, piece = piece.number, "downloaded piece over RDMA");
@@ -1145,7 +1154,7 @@ impl Piece {
                 // in-flight claim while TCP overwrites the same piece range.
                 collect_rdma_download_piece_metrics("fallback_digest");
                 debug!(parent = %piece.parent.id, %err, "RDMA digest failed, retrying with TCP");
-                self.download_socket_piece(&piece, "tcp").await
+                self.download_socket_piece(piece, "tcp").await
             }
             Err(err) => {
                 collect_rdma_download_piece_metrics("failed");
@@ -1160,6 +1169,7 @@ impl Piece {
         protocol: &str,
     ) -> Result<metadata::Piece> {
         let parent = piece.parent;
+        let tcp_fallback = self.config.storage.rdma.mode == RdmaMode::Prefer;
         let (downloader, ip, port, protocol) = match (
             protocol,
             parent.download_ip.as_deref(),
@@ -1168,8 +1178,14 @@ impl Piece {
         ) {
             ("tcp", Some(ip), Some(port), _) => (&self.tcp_downloader, ip, port, "tcp"),
             ("quic", Some(ip), _, Some(port)) => (&self.quic_downloader, ip, port, "quic"),
+            _ if tcp_fallback => {
+                return Err(Error::Rdma(format!(
+                    "parent {} did not advertise a TCP storage endpoint",
+                    parent.id
+                )));
+            }
             _ => {
-                warn!("fall back to grpc downloader");
+                warn!("peer storage endpoint unavailable, trying host address");
                 let host = parent
                     .host
                     .as_ref()
@@ -1177,7 +1193,11 @@ impl Piece {
                 (&self.tcp_downloader, host.ip.as_str(), host.port, "tcp")
             }
         };
-        let addr = format_socket_addr(IpAddr::from_str(ip)?, port as u16);
+        let port = u16::try_from(port)
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| Error::InvalidPeer(parent.id.clone()))?;
+        let addr = format_socket_addr(IpAddr::from_str(ip)?, port);
         let content = match piece.kind {
             PieceKind::Regular => {
                 downloader
@@ -1200,7 +1220,7 @@ impl Piece {
                     .await?
             }
         };
-        if self.config.storage.rdma.mode == RdmaMode::Prefer && content.1 != piece.offset {
+        if tcp_fallback && content.1 != piece.offset {
             return Err(Error::Rdma(format!(
                 "TCP fallback returned offset {}, expected {}",
                 content.1, piece.offset
@@ -1266,7 +1286,9 @@ impl Piece {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::StreamExt;
     use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::tempdir;
 
     async fn piece(dir: &Path) -> Piece {
@@ -1293,7 +1315,8 @@ mod tests {
         .unwrap()
     }
 
-    struct TcpPiece;
+    #[derive(Default)]
+    struct TcpPiece(AtomicUsize);
 
     #[async_trait::async_trait]
     impl piece_downloader::Downloader for TcpPiece {
@@ -1304,8 +1327,8 @@ mod tests {
             _: &str,
             _: &str,
         ) -> Result<(PieceContentStream, u64, String)> {
-            use futures::StreamExt;
             assert_eq!((addr, number), ("127.0.0.1:65001", 0));
+            self.0.fetch_add(1, Ordering::Relaxed);
             let stream = futures::stream::iter([Ok(bytes::Bytes::from_static(b"hello"))]).boxed();
             Ok((stream, 0, "crc32:907060870".into()))
         }
@@ -1339,7 +1362,8 @@ mod tests {
             config.storage.rdma.mode = mode;
             config.download.protocol = "quic".into();
             let mut piece = piece_with_config(dir.path(), config).await;
-            piece.tcp_downloader = Arc::new(TcpPiece);
+            let tcp = Arc::new(TcpPiece::default());
+            piece.tcp_downloader = tcp.clone();
             let task_id = "0".repeat(64);
             let piece_id = piece.id(&task_id, 0);
             piece
@@ -1361,10 +1385,74 @@ mod tests {
                 assert!(metadata.is_finished());
                 assert_eq!(metadata.parent_id.as_deref(), Some("parent-1"));
                 assert_eq!(piece.storage.get_piece(&piece_id).unwrap(), Some(metadata));
+                assert_eq!(tcp.0.load(Ordering::Relaxed), 1);
             } else {
                 assert!(matches!(result, Err(Error::Rdma(_))));
                 assert_eq!(piece.storage.get_piece(&piece_id).unwrap(), None);
+                assert_eq!(tcp.0.load(Ordering::Relaxed), 0);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn rdma_transfer_or_digest_failure_replays_the_whole_piece_once() {
+        let cases = [
+            Err(Error::Rdma(
+                "peer disconnected while reading a piece".into(),
+            )),
+            Ok((
+                futures::stream::iter([Ok(bytes::Bytes::from_static(b"wrong"))]).boxed(),
+                0,
+                "crc32:907060870".into(),
+            )),
+        ];
+        for result in cases {
+            let dir = tempdir().unwrap();
+            let mut config = Config::default();
+            config.storage.rdma.mode = RdmaMode::Prefer;
+            let mut piece = piece_with_config(dir.path(), config).await;
+            let tcp = Arc::new(TcpPiece::default());
+            piece.tcp_downloader = tcp.clone();
+            let task_id = "0".repeat(64);
+            let piece_id = piece.id(&task_id, 0);
+            piece
+                .storage
+                .download_task_started(&task_id, 5, 5, None)
+                .await
+                .unwrap();
+            piece
+                .storage
+                .download_piece_started(&piece_id, 0, 0, 5)
+                .await
+                .unwrap();
+            let parent = piece_collector::CollectedParent {
+                id: "parent-1".into(),
+                download_ip: Some("127.0.0.1".into()),
+                download_tcp_port: Some(65001),
+                ..Default::default()
+            };
+            let request = ParentPiece {
+                kind: PieceKind::Regular,
+                id: &piece_id,
+                task_id: &task_id,
+                host_id: "host-1",
+                number: 0,
+                offset: 0,
+                length: 5,
+                parent: &parent,
+            };
+            let metadata = piece.finish_rdma_attempt(&request, result).await.unwrap();
+            assert_eq!(tcp.0.load(Ordering::Relaxed), 1);
+            assert!(metadata.is_finished());
+            assert_eq!(piece.storage.get_piece(&piece_id).unwrap(), Some(metadata));
+            let (_, mut reader) = piece
+                .storage
+                .upload_piece(&piece_id, &task_id, None)
+                .await
+                .unwrap();
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, b"hello");
         }
     }
 

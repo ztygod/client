@@ -51,10 +51,13 @@ const FAILED: u8 = 0;
 const RELEASE_SIZE: usize = 2 * size_of::<u64>();
 const REGION_SIZE: usize = RELEASE_SIZE + 2 * size_of::<u64>();
 
-pub(crate) fn budget() -> Result<ResourceBudget, SessionError> {
+pub(crate) fn budget(config: &Rdma) -> Result<ResourceBudget, SessionError> {
+    let max_registered_bytes = usize::try_from(config.max_registered_bytes.as_u64())
+        .map_err(|_| SessionError::InvalidOptions("registered memory budget exceeds usize"))?;
     ResourceBudget::new(Limits {
-        max_registered_bytes: 256 * 1024 * 1024,
-        max_cached_export_bytes: 32 * 1024 * 1024,
+        max_sessions: usize::from(config.max_sessions),
+        max_registered_bytes,
+        max_cached_export_bytes: max_registered_bytes.min(32 * 1024 * 1024),
         max_cached_export_buffers: 32,
         max_read_buffers: 2,
         ..Limits::default()
