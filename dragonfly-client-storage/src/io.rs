@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+use crate::piece_notifier::PieceWrite;
 use bytes::{Bytes, BytesMut};
 use dragonfly_client_core::{Error, Result};
 use dragonfly_client_util::buffer_pool::BufferPool;
@@ -392,10 +393,24 @@ fn write_all_vectored_at(fd: &File, chunks: &[Bytes], mut offset: u64) -> io::Re
 /// dropped off the runtime.
 pub async fn write_range_from_stream<S>(
     fd: Arc<File>,
+    offset: u64,
+    expected_length: u64,
+    buffer_size: usize,
+    stream: &mut S,
+) -> Result<WriteRangeResponse>
+where
+    S: Stream<Item = io::Result<Bytes>> + Unpin + ?Sized,
+{
+    write_claimed_range_from_stream(fd, offset, expected_length, buffer_size, stream, None).await
+}
+
+pub(crate) async fn write_claimed_range_from_stream<S>(
+    fd: Arc<File>,
     mut offset: u64,
     expected_length: u64,
     buffer_size: usize,
     stream: &mut S,
+    claim: Option<Arc<PieceWrite>>,
 ) -> Result<WriteRangeResponse>
 where
     S: Stream<Item = io::Result<Bytes>> + Unpin + ?Sized,
@@ -464,7 +479,10 @@ where
         batch_size = 0;
 
         let fd = fd.clone();
+        let claim = claim.clone();
         in_flight = Some(tokio::task::spawn_blocking(move || {
+            // The caller may time out or be cancelled while pwritev is running.
+            let _claim = claim;
             let mut chunks = filled;
             write_all_vectored_at(&fd, &chunks, filled_offset)?;
 
@@ -1037,6 +1055,60 @@ mod tests {
             let result = writer.await.unwrap();
             assert!(!returned_before_write);
             assert!(matches!(result, Err(Error::IO(err)) if err.kind() == io::ErrorKind::ConnectionReset));
+            assert_eq!(std::fs::read(path).unwrap(), b"old!");
+        });
+    }
+
+    #[test]
+    fn cancelled_writer_keeps_piece_claim_until_queued_write_completes() {
+        use crate::piece_notifier::{Claim, PieceNotifier};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("piece");
+            File::create(&path).unwrap();
+            let fd = open_rw(&path);
+
+            let pieces = PieceNotifier::default();
+            let piece_id = "piece-0";
+            assert!(matches!(pieces.claim(piece_id), Claim::Owner));
+            let claim = pieces.hold_write(piece_id);
+            let (release, blocked) = std::sync::mpsc::channel();
+            let (staged, queued) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || blocked.recv());
+            let writer = tokio::spawn(async move {
+                let mut chunks = futures::stream::iter([Ok(Bytes::from_static(b"old!"))])
+                    .chain(futures::stream::once(async move {
+                        staged.send(()).unwrap();
+                        std::future::pending::<io::Result<Bytes>>().await
+                    }))
+                    .boxed();
+                write_claimed_range_from_stream(fd, 0, 8, 4, &mut chunks, claim).await
+            });
+
+            queued.await.unwrap();
+            writer.abort();
+            assert!(matches!(writer.await, Err(err) if err.is_cancelled()));
+            pieces.remove_and_notify(piece_id);
+
+            let Claim::InFlight(notifier) = pieces.claim(piece_id) else {
+                panic!("a retry claimed a piece while its old write was queued");
+            };
+            let notified = notifier.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), notified)
+                .await
+                .unwrap();
+
+            assert!(matches!(pieces.claim(piece_id), Claim::Owner));
             assert_eq!(std::fs::read(path).unwrap(), b"old!");
         });
     }

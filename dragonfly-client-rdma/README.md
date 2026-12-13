@@ -50,6 +50,14 @@ build time; configure `PKG_CONFIG_PATH` for a custom installation.
 
 ## Enable RDMA in dfdaemon
 
+The standard client image for Linux amd64, arm64 and riscv64 includes the
+libfabric and verbs runtime. GNU/Linux release binaries include RDMA support.
+For tar archives, install the runtime libraries on the host. On Debian this
+means `libfabric1` and `ibverbs-providers`. The riscv64 archive targets Debian
+13 (Trixie) or a compatible GNU/Linux system. The x86_64 and aarch64 GNU
+packages declare their runtime dependencies, and their static musl variants
+provide TCP and QUIC.
+
 Build on Linux with libfabric >= 1.17 and its verbs provider.
 
 ```sh

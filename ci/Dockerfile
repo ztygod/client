@@ -1,14 +1,16 @@
-FROM rust:1.88.0 AS builder
+FROM debian:trixie-slim AS builder
 
 WORKDIR /app/client
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    cmake libclang-dev pkg-config protobuf-compiler libprotobuf-dev git \
+    build-essential ca-certificates cmake git libclang-dev libfabric-dev \
+    libprotobuf-dev pkg-config protobuf-compiler rustup \
     && rm -rf /var/lib/apt/lists/*
 
 COPY .git ./.git
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY .cargo ./.cargo
+RUN rustup toolchain install 1.88.0 --profile minimal
 
 COPY dragonfly-client/Cargo.toml ./dragonfly-client/Cargo.toml
 COPY dragonfly-client/src ./dragonfly-client/src
@@ -46,25 +48,32 @@ ARG TARGETPLATFORM
 RUN case "${TARGETPLATFORM}" in \
   "linux/arm64") export JEMALLOC_SYS_WITH_LG_PAGE=16;; \
   esac && \
-  cargo build --release --verbose --bin dfget --bin dfdaemon --bin dfcache --bin dfstore --bin dfctl
+  cargo build --locked --release --features dragonfly-client/rdma \
+    --bin dfget --bin dfdaemon --bin dfcache --bin dfstore --bin dfctl --bin dfinit
 
-FROM alpine:3.23.4@sha256:5b10f432ef3da1b8d4c7eb6c487f2f5a8f096bc91145e68878dd4a5019afde11 AS health
+FROM scratch AS release-binaries
 
+COPY --from=builder /app/client/target/release/dfget /dfget
+COPY --from=builder /app/client/target/release/dfdaemon /dfdaemon
+COPY --from=builder /app/client/target/release/dfcache /dfcache
+COPY --from=builder /app/client/target/release/dfstore /dfstore
+COPY --from=builder /app/client/target/release/dfctl /dfctl
+COPY --from=builder /app/client/target/release/dfinit /dfinit
+
+FROM --platform=$BUILDPLATFORM alpine:3.23.4@sha256:5b10f432ef3da1b8d4c7eb6c487f2f5a8f096bc91145e68878dd4a5019afde11 AS health
+
+ARG TARGETARCH
 ENV GRPC_HEALTH_PROBE_VERSION=v0.4.53
 
-RUN if [ "$(uname -m)" = "ppc64le" ]; then \
-    wget -qO/bin/grpc_health_probe https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/${GRPC_HEALTH_PROBE_VERSION}/grpc_health_probe-linux-ppc64le; \
-    elif [ "$(uname -m)" = "aarch64" ]; then \
-    wget -qO/bin/grpc_health_probe https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/${GRPC_HEALTH_PROBE_VERSION}/grpc_health_probe-linux-arm64; \
-    else \
-    wget -qO/bin/grpc_health_probe https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/${GRPC_HEALTH_PROBE_VERSION}/grpc_health_probe-linux-amd64; \
-    fi && \
+RUN wget -qO/bin/grpc_health_probe \
+    "https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/${GRPC_HEALTH_PROBE_VERSION}/grpc_health_probe-linux-${TARGETARCH}" && \
     chmod +x /bin/grpc_health_probe
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl bash-completion \
-    dstat iperf fio dnsutils iputils-ping lsof strace net-tools procps apache2-utils sysstat \
+    pcp iperf fio dnsutils iputils-ping lsof strace net-tools procps apache2-utils sysstat \
+    libfabric1 ibverbs-providers \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app/client/target/release/dfget /usr/local/bin/dfget
@@ -73,5 +82,7 @@ COPY --from=builder /app/client/target/release/dfcache /usr/local/bin/dfcache
 COPY --from=builder /app/client/target/release/dfstore /usr/local/bin/dfstore
 COPY --from=builder /app/client/target/release/dfctl /usr/local/bin/dfctl
 COPY --from=health /bin/grpc_health_probe /bin/grpc_health_probe
+
+RUN /usr/local/bin/dfdaemon --help >/dev/null
 
 ENTRYPOINT ["/usr/local/bin/dfdaemon"]

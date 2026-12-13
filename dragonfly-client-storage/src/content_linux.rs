@@ -308,21 +308,42 @@ impl Content {
     where
         S: Stream<Item = std::io::Result<Bytes>> + Unpin + ?Sized,
     {
-        let task_path = self.get_task_path(task_id);
+        self.write_piece_range(
+            &self.get_task_path(task_id),
+            offset,
+            expected_length,
+            stream,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn write_piece_range<S>(
+        &self,
+        task_path: &Path,
+        offset: u64,
+        expected_length: u64,
+        stream: &mut S,
+        claim: Option<Arc<crate::piece_notifier::PieceWrite>>,
+    ) -> Result<super::io::WriteRangeResponse>
+    where
+        S: Stream<Item = std::io::Result<Bytes>> + Unpin + ?Sized,
+    {
         let fd = self
             .fd_cache
-            .open_write(&task_path)
+            .open_write(task_path)
             .await
             .inspect_err(|err| {
                 error!("open {:?} failed: {}", task_path, err);
             })?;
 
-        let response = super::io::write_range_from_stream(
+        let response = super::io::write_claimed_range_from_stream(
             fd.clone(),
             offset,
             expected_length,
             self.config.storage.write_buffer_size,
             stream,
+            claim,
         )
         .await
         .inspect_err(|err| {
@@ -565,29 +586,14 @@ impl Content {
     where
         S: Stream<Item = std::io::Result<Bytes>> + Unpin + ?Sized,
     {
-        let task_path = self.get_persistent_task_path(task_id);
-        let fd = self
-            .fd_cache
-            .open_write(&task_path)
-            .await
-            .inspect_err(|err| {
-                error!("open {:?} failed: {}", task_path, err);
-            })?;
-
-        let response = super::io::write_range_from_stream(
-            fd.clone(),
+        self.write_piece_range(
+            &self.get_persistent_task_path(task_id),
             offset,
             expected_length,
-            self.config.storage.write_buffer_size,
             stream,
+            None,
         )
         .await
-        .inspect_err(|err| {
-            error!("write {:?} failed: {}", task_path, err);
-        })?;
-
-        self.writeback.trigger(&fd, offset, response.length).await;
-        Ok(response)
     }
 
     /// Deletes the persistent task content.
@@ -859,29 +865,14 @@ impl Content {
     where
         S: Stream<Item = std::io::Result<Bytes>> + Unpin + ?Sized,
     {
-        let task_path = self.get_persistent_cache_task_path(task_id);
-        let fd = self
-            .fd_cache
-            .open_write(&task_path)
-            .await
-            .inspect_err(|err| {
-                error!("open {:?} failed: {}", task_path, err);
-            })?;
-
-        let response = super::io::write_range_from_stream(
-            fd.clone(),
+        self.write_piece_range(
+            &self.get_persistent_cache_task_path(task_id),
             offset,
             expected_length,
-            self.config.storage.write_buffer_size,
             stream,
+            None,
         )
         .await
-        .inspect_err(|err| {
-            error!("write {:?} failed: {}", task_path, err);
-        })?;
-
-        self.writeback.trigger(&fd, offset, response.length).await;
-        Ok(response)
     }
 
     /// Deletes the persistent cache task content.
