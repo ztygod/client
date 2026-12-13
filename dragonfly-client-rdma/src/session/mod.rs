@@ -14,13 +14,13 @@
  * limitations under the License.
  */
 
-//! Blocking sessions. Native resources stay on the thread that creates them.
+//! Blocking sessions with one native owner at a time.
 //! Failed or timed-out I/O retains its memory until endpoint close succeeds.
 
 mod exports;
 pub(crate) mod read;
 pub use exports::{ExportBuffer, ExportId, ExportedRegion};
-pub use read::{CompletedRead, ReadCompletion, ReadOptions};
+pub use read::{CompletedRead, ReadOptions};
 
 use crate::SessionError;
 use std::time::Duration;
@@ -151,11 +151,7 @@ mod tests {
             ));
         }
     }
-}
 
-#[cfg(test)]
-mod region_tests {
-    use super::*;
     #[test]
     fn remote_metadata_is_checked_before_native_access() {
         assert!(RemoteRegion {

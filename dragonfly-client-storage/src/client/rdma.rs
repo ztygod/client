@@ -61,7 +61,7 @@ pub struct RdmaClient {
 }
 
 impl RdmaClient {
-    /// Checks local verbs capability once before enabling the piece downloader.
+    /// Discovers a local verbs candidate. The session checks compatibility at connect.
     pub async fn new(config: &Rdma) -> Result<Self> {
         if config.timeout.is_zero() || config.timeout > Duration::from_secs(600) {
             return Err(Error::Rdma("timeout must be in (0, 600] seconds".into()));
@@ -103,7 +103,6 @@ impl RdmaClient {
         })
     }
 
-    /// Returns the shared budget used by the download sessions.
     pub fn resource_budget(&self) -> ResourceBudget {
         self.budget.clone()
     }
@@ -141,6 +140,8 @@ impl RdmaClient {
             )));
         }
 
+        // The pool slot covers checkout and eviction. The native permit
+        // stays with the session until provider cleanup succeeds.
         let slot = match self.slots.clone().try_acquire_owned() {
             Ok(slot) => {
                 drop(sessions);
@@ -154,6 +155,7 @@ impl RdmaClient {
                     .idle
                     .pop_front()
                     .ok_or_else(|| Error::Rdma("all client sessions are in use".into()))?;
+                // Free the native session before reusing its admission slot.
                 drop(sessions);
                 worker
                     .close()
@@ -209,6 +211,8 @@ impl RdmaClient {
                 }
 
                 let data = session.read_lease(export.region)?;
+                // Release promises that the matching Read completed and that
+                // no further operation will use this export.
                 let release = rdma::encode_release(export.id);
                 session.send(&release)?;
                 if session.receive()? != release {
@@ -221,6 +225,7 @@ impl RdmaClient {
             .await
             .map_err(|err| Error::Rdma(err.to_string()))?;
 
+        // A native error bypasses the idle pool. A Vortex status can reuse the session.
         self.sessions.lock().await.idle.push_back(IdleSession {
             addr,
             connection,

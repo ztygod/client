@@ -80,16 +80,6 @@ int d7y_rdma_cq_poll_many(void *cq, struct d7y_rdma_completion *entries, size_t 
     }
     return (int)ret;
 }
-int d7y_rdma_cq_poll(void *cq, void **context, size_t *length, uint64_t *flags,
-                int *provider_error, char *diagnostic, size_t diagnostic_size)
-{
-    struct d7y_rdma_completion entry = {0};
-    int ret = d7y_rdma_cq_poll_many(cq, &entry, 1, provider_error, diagnostic, diagnostic_size);
-    *context = entry.context;
-    *length = entry.length;
-    *flags = entry.flags;
-    return ret;
-}
 int d7y_rdma_is_again(int code)
 {
     return code == -FI_EAGAIN;

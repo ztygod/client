@@ -25,9 +25,6 @@ int d7y_rdma_post_send(void *ep, void *data, size_t size, void *desc, void *cont
 int d7y_rdma_post_recv(void *ep, void *data, size_t size, void *desc, void *context);
 int d7y_rdma_post_read(void *ep, void *data, size_t size, void *desc,
                   uint64_t address, uint64_t key, void *context);
-/* 0 = empty, 1 = success, negative = error, including decoded CQ errors. */
-int d7y_rdma_cq_poll(void *cq, void **context, size_t *length, uint64_t *flags,
-                int *provider_error, char *diagnostic, size_t diagnostic_size);
 #define D7Y_RDMA_CQ_BATCH_MAX 32
 struct d7y_rdma_completion {
     void *context;

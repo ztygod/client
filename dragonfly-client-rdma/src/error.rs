@@ -113,15 +113,9 @@ pub(crate) fn fabric_error(operation: &'static str, code: i32) -> FabricError {
 }
 
 #[cfg(all(target_os = "linux", feature = "rdma"))]
-pub(crate) fn check(
-    operation: &'static str,
-    code: i32,
-    provider_code: i32,
-) -> Result<(), SessionError> {
+pub(crate) fn check(operation: &'static str, code: i32) -> Result<(), SessionError> {
     if code < 0 {
-        let mut error = fabric_error(operation, code);
-        error.provider_code = provider_code;
-        Err(error.into())
+        Err(fabric_error(operation, code).into())
     } else {
         Ok(())
     }

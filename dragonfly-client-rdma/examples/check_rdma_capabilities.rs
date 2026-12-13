@@ -14,16 +14,8 @@
  * limitations under the License.
  */
 
-//! Check local RDMA capabilities and native resource creation.
-//!
-//! - Query whether the selected provider/domain supports FI_EP_MSG, messaging,
-//!   and remote reads.
-//! - Print device, MR mode, threading, and progress settings for troubleshooting.
-//! - With --open-resources, check creation and closure of Fabric, Domain, and
-//!   TX/RX completion queues.
-//! - Default builds and non-Linux targets report why RDMA is unavailable. Native
-//!   checks require Linux, --features rdma, and libfabric. Local candidates alone
-//!   do not establish peer connectivity or throughput.
+//! Probe local verbs interfaces. `--open-resources` checks native allocation
+//! and close without connecting to a peer.
 
 use dragonfly_client_rdma::{
     probe, ProbeOptions, ProbeResult, RdmaResources, ResourceOptions, UnavailableReason,

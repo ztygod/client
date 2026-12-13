@@ -14,15 +14,9 @@
  * limitations under the License.
  */
 
-//! Build native RDMA dependencies when Cargo compiles this crate.
-//!
-//! With the rdma feature enabled for a Linux target, locate libfabric >= 1.17,
-//! compile the C shim under c/, and emit link configuration for Rust FFI calls.
-//! Default builds and non-Linux targets skip native setup and need no libfabric.
+//! Build the libfabric shim only for Linux targets with the `rdma` feature.
 
 fn main() {
-    // Rust calls these five shim modules through FFI. Rebuild when their C
-    // sources or headers change.
     const SHIM_FILES: [&str; 5] = ["probe", "resource", "endpoint", "memory", "transfer"];
     println!("cargo:rerun-if-changed=c/compat.h");
     for name in SHIM_FILES {
@@ -30,13 +24,10 @@ fn main() {
         println!("cargo:rerun-if-changed=c/{name}.h");
     }
 
-    // The feature enables the optional cc/pkg-config build dependencies. Check
-    // Cargo's target OS, rather than the build host OS, for cross-compilation.
+    // Gate native builds on the target OS, including when cross-compiling.
     #[cfg(feature = "rdma")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         let mut pkg_config = pkg_config::Config::new();
-        // Check the version and collect include paths and preprocessor defines.
-        // Defer libfabric link directives until after the static shim is built.
         let library = pkg_config
             .atleast_version("1.17")
             .cargo_metadata(false)
@@ -48,15 +39,11 @@ fn main() {
                 )
             });
 
-        // Compile the C shim into a static library for Rust extern declarations.
-        // cc writes artifacts to Cargo's OUT_DIR and emits their link directives.
         let mut build = cc::Build::new();
         for name in SHIM_FILES {
             build.file(format!("c/{name}.c"));
         }
-        // Use C11 and treat compiler warnings as errors to catch shim issues.
         build.std("c11").warnings(true).warnings_into_errors(true);
-        // Honor pkg-config settings, including custom libfabric installations.
         for path in library.include_paths {
             build.include(path);
         }
@@ -65,9 +52,7 @@ fn main() {
         }
         build.compile("dragonfly_rdma_shim");
 
-        // Query again to emit libfabric search paths and link directives.
-        // GNU --as-needed requires libfabric after the static shim that references
-        // it; otherwise the dependency may be discarded or symbols left unresolved.
+        // With GNU --as-needed, the shim must precede libfabric.
         pkg_config
             .cargo_metadata(true)
             .probe("libfabric")

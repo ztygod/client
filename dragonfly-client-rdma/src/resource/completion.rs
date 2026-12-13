@@ -32,7 +32,7 @@ pub(crate) mod operation {
     use crate::resource::memory::RegisteredBuffer;
     use crate::{CompletionQueue, SessionError};
     use std::ffi::c_void;
-    use std::ptr::{self, NonNull};
+    use std::ptr::NonNull;
 
     #[derive(Clone, Copy)]
     pub(crate) enum Kind {
@@ -51,8 +51,8 @@ pub(crate) mod operation {
         }
     }
 
-    // The provider may write to struct fi_context. Allocate it in C with the
-    // correct alignment/layout, and keep its address stable until completion.
+    // The provider may write to fi_context. Allocate it in C for the correct
+    // layout and retain it through completion or endpoint close.
     pub(crate) struct Context(NonNull<c_void>);
     impl Context {
         pub(crate) fn new() -> Result<Self, SessionError> {
@@ -71,6 +71,8 @@ pub(crate) mod operation {
     }
     impl Drop for Context {
         fn drop(&mut self) {
+            // SAFETY: this owns the shim allocation. Pending I/O keeps the
+            // context alive until the provider no longer uses it.
             unsafe { d7y_rdma_context_free(self.0.as_ptr()) };
         }
     }
@@ -105,12 +107,7 @@ pub(crate) mod operation {
                     diagnostic.len(),
                 )
             };
-            check_diagnostic(
-                "fi_cq_read/readerr batch",
-                code,
-                provider_error,
-                &diagnostic,
-            )?;
+            check_diagnostic("fi_cq_read/readerr", code, provider_error, &diagnostic)?;
             let count = code as usize;
             if count > entries.len() {
                 return Err(SessionError::Protocol("CQ batch exceeds capacity"));
@@ -118,26 +115,9 @@ pub(crate) mod operation {
             Ok(count)
         }
         pub(crate) fn poll(&self) -> Result<Option<Completion>, SessionError> {
-            let mut context = ptr::null_mut();
-            let (mut length, mut flags, mut provider_error) = (0, 0, 0);
-            let mut diagnostic = [0; 512];
-            let code = unsafe {
-                d7y_rdma_cq_poll(
-                    self.inner.as_ptr()?,
-                    &mut context,
-                    &mut length,
-                    &mut flags,
-                    &mut provider_error,
-                    diagnostic.as_mut_ptr(),
-                    diagnostic.len(),
-                )
-            };
-            check_diagnostic("fi_cq_read/readerr", code, provider_error, &diagnostic)?;
-            Ok((code == 1).then_some(Completion {
-                context,
-                length,
-                flags,
-            }))
+            let mut entry = Completion::default();
+            let count = self.poll_many(std::slice::from_mut(&mut entry))?;
+            Ok((count == 1).then_some(entry))
         }
     }
 }

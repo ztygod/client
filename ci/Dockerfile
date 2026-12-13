@@ -37,7 +37,6 @@ COPY dragonfly-client-metric/src ./dragonfly-client-metric/src
 
 COPY dragonfly-client-rdma ./dragonfly-client-rdma
 
-
 COPY dragonfly-client-util/Cargo.toml ./dragonfly-client-util/Cargo.toml
 COPY dragonfly-client-util/src ./dragonfly-client-util/src
 

@@ -112,11 +112,11 @@ impl Session {
     pub fn resource_usage(&self) -> Result<crate::ResourceUsage, SessionError> {
         Err(unavailable())
     }
-    /// Release a quiescent region on a supported platform.
+    /// Returns an unavailable-platform error.
     ///
     /// # Safety
-    /// All peers must have finished accessing the export and must never reuse its
-    /// address/key. See Session::release_export on Linux with the rdma feature.
+    /// Portable callers must ensure that every peer has completed access and
+    /// discarded the export address and key before calling this API.
     pub unsafe fn release_export(&mut self, _: ExportId) -> Result<bool, SessionError> {
         Err(unavailable())
     }
@@ -138,16 +138,6 @@ impl Session {
         _: &[RemoteRegion],
         _: ReadOptions,
         _: impl FnMut(usize, CompletedRead) -> Result<(), SessionError>,
-    ) -> Result<(), SessionError> {
-        Err(unavailable())
-    }
-    pub(crate) fn read_many_until(
-        &mut self,
-        _: std::time::Instant,
-        _: &[RemoteRegion],
-        _: ReadOptions,
-        _: impl FnMut(usize, CompletedRead) -> Result<(), SessionError>,
-        _: impl Fn() -> bool,
     ) -> Result<(), SessionError> {
         Err(unavailable())
     }

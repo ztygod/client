@@ -1150,8 +1150,8 @@ impl Piece {
                 Ok(metadata)
             }
             Err(err @ Error::DigestMismatch(..)) if mode == RdmaMode::Prefer => {
-                // The digest was checked after all writes finished. Reuse the
-                // in-flight claim while TCP overwrites the same piece range.
+                // Writes completed before the digest check. Keep the claim
+                // across the TCP overwrite so another downloader cannot race it.
                 collect_rdma_download_piece_metrics("fallback_digest");
                 debug!(parent = %piece.parent.id, %err, "RDMA digest failed, retrying with TCP");
                 self.download_socket_piece(piece, "tcp").await

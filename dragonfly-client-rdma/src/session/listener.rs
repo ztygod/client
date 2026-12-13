@@ -17,7 +17,6 @@
 use super::connection::Session;
 use super::progress::Progress;
 use super::*;
-use crate::error::check;
 use crate::ffi::query_session as query;
 use crate::ffi::raw::*;
 use crate::resource::endpoint::{EventQueue, PassiveEndpoint};
@@ -38,9 +37,9 @@ pub struct Listener {
 
 struct AcceptedSession(Session);
 
-// SAFETY: handoff moves the entire domain, endpoint and queues to one owner.
-// The only shared native resource is the Arc-owned fabric, whose control
-// interfaces are thread-safe. The listener never accesses the accepted domain.
+// SAFETY: the handoff moves the whole FI_THREAD_DOMAIN ownership group.
+// The listener keeps no reference to the accepted domain, endpoint or queues.
+// Only the fabric is shared, and its control operations are thread-safe.
 unsafe impl Send for AcceptedSession {}
 
 impl AcceptedSession {
@@ -122,15 +121,9 @@ impl Listener {
                 let mut endpoint_opened = false;
                 let result = (|| {
                     let permit = self.budget.session()?;
-                    check(
-                        "validate accepted fi_info",
-                        unsafe { d7y_rdma_session_validate(info.as_ptr()) },
-                        0,
-                    )?;
                     let fabric = Fabric {
                         inner: Arc::clone(&self.fabric.inner),
                     };
-                    // The domain and endpoint use this request's CM info.
                     let mut session = Session::build(
                         fabric,
                         &info,
@@ -142,8 +135,8 @@ impl Listener {
                     session.accept_connection(deadline)?;
                     Ok(session)
                 })();
-                // Once an endpoint owns the CM request, its close path owns
-                // cleanup. Never reject a request after accept/EP teardown.
+                // Before endpoint creation the listener must reject a failed
+                // request. After that, endpoint teardown owns cleanup.
                 if result.is_err() && !endpoint_opened {
                     self.pep.reject(&info);
                 }

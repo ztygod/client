@@ -14,13 +14,10 @@
  * limitations under the License.
  */
 
-//! Verbs discovery, owned native resources, reusable sessions and async workers.
+//! Libfabric verbs transport for Dragonfly peers.
 //!
-//! A candidate is not proof of hardware offload or a working remote connection.
-//! Fabric, Domain and completion queue ownership is managed through Rust RAII.
-//! The blocking Session API exchanges messages, reads registered memory, and
-//! explicitly closes resources. Applications retain their own integrity checks. Target hardware still
-//! requires validation with examples/verify_read_export_lifecycle.rs.
+//! [`Session`] owns the native connection. [`SessionWorker`] runs it on a dedicated
+//! thread for async callers. Applications define control messages and verify data.
 
 pub mod capability;
 pub mod error;
@@ -33,15 +30,14 @@ pub mod worker;
 mod ffi;
 
 pub use capability::{
-    probe, EndpointType, ProbeOptions, ProbeResult, RdmaCapability, ReadCapabilities,
-    UnavailableReason,
+    probe, ProbeOptions, ProbeResult, RdmaCapability, ReadCapabilities, UnavailableReason,
 };
 pub use error::{FabricError, ProbeError, ResourceError, SessionError};
 pub use limits::{Limits, ResourceBudget, ResourceUsage};
 pub const MAX_TRANSFER_SIZE: usize = 64 * 1024 * 1024;
 pub use resource::{CompletionQueue, CqOptions, Domain, Fabric, RdmaResources, ResourceOptions};
 pub use session::{
-    CompletedRead, ExportBuffer, ExportId, ExportedRegion, Listener, ReadCompletion, ReadOptions,
-    RemoteRegion, Session, SessionOptions,
+    CompletedRead, ExportBuffer, ExportId, ExportedRegion, Listener, ReadOptions, RemoteRegion,
+    Session, SessionOptions,
 };
-pub use worker::{ReadStream, SessionWorker};
+pub use worker::SessionWorker;

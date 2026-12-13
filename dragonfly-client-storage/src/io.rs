@@ -481,7 +481,8 @@ where
         let fd = fd.clone();
         let claim = claim.clone();
         in_flight = Some(tokio::task::spawn_blocking(move || {
-            // The caller may time out or be cancelled while pwritev is running.
+            // Cancelling the async caller does not stop pwritev. The claim
+            // prevents another downloader from writing this range until we exit.
             let _claim = claim;
             let mut chunks = filled;
             write_all_vectored_at(&fd, &chunks, filled_offset)?;

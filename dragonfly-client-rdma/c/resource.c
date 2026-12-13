@@ -75,4 +75,3 @@ void *d7y_rdma_dup_info(const void *info)
 {
     return info ? fi_dupinfo(info) : NULL;
 }
-

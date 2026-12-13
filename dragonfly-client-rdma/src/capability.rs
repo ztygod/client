@@ -55,12 +55,6 @@ impl ProbeOptions {
     }
 }
 
-/// Endpoint type supported by this initial discovery implementation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EndpointType {
-    Message,
-}
-
 /// Capabilities required to serve as both a reader and a remote Read target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadCapabilities {
@@ -72,7 +66,7 @@ pub struct ReadCapabilities {
 }
 
 impl ReadCapabilities {
-    /// Whether all requirements of the initial transport are advertised.
+    /// Whether the provider advertises the required messaging and Read capabilities.
     pub fn is_supported(&self) -> bool {
         self.messaging && self.rma && self.read && self.remote_read && self.remote_communication
     }
@@ -84,13 +78,12 @@ pub struct RdmaCapability {
     pub provider: String,
     pub domain: String,
     pub device: Option<String>,
-    pub endpoint_type: EndpointType,
     pub capabilities: ReadCapabilities,
     /// Raw libfabric capability flags, preserved for diagnostics.
     pub raw_capabilities: u64,
     /// Required application mode flags; resource creation must honor these.
     pub mode: u64,
-    /// Required memory registration flags; discovery does not implement them.
+    /// Memory registration requirements reported by the provider.
     pub mr_mode: u64,
     /// Raw libfabric endpoint protocol and its version.
     pub protocol: u32,

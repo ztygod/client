@@ -719,9 +719,10 @@ fn windowed_reads_preserve_input_identity_and_bound_registered_working_set() {
             )
             .unwrap();
         assert!(seen.into_iter().all(|seen| seen));
-        assert!(session.resources().unwrap().read_pool.len() <= 4);
-        assert!(session.resources().unwrap().read_pool_bytes <= 32768);
-        assert!(session.resources().unwrap().reads.is_none());
+        let resources = session.resources().unwrap();
+        assert!(resources.read_pool.len() <= 4);
+        assert!(resources.read_pool_bytes <= 32768);
+        assert!(resources.reads.as_ref().unwrap().is_empty());
     }
     session.send(b"done").unwrap();
     assert_eq!(session.receive().unwrap(), b"ok");
@@ -812,7 +813,8 @@ fn callback_cancellation_drains_all_submitted_reads_and_keeps_session_reusable()
     assert!(matches!(result, Err(SessionError::Cancelled)));
     assert_eq!(callbacks, 1);
     assert!(session.state == State::Connected);
-    assert!(session.resources().unwrap().reads.is_none());
+    let resources = session.resources().unwrap();
+    assert!(resources.reads.as_ref().unwrap().is_empty());
     session.send(b"after cancel").unwrap();
     assert_eq!(session.receive().unwrap(), b"ok");
     session.try_close().unwrap();

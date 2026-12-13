@@ -1,8 +1,7 @@
 # RDMA validation record
 
-The [OSPP project page](https://summer.ospp.ac.cn/org/prodetail/2672e0087?lang=zh&list=pro)
-lists RISC-V64 and calls for a real RoCE or InfiniBand configuration and a
-same-condition TCP/RDMA comparison.
+Historical results and acceptance procedures for
+[OSPP 2672e0087](https://summer.ospp.ac.cn/org/prodetail/2672e0087?lang=zh&list=pro).
 
 ## Verified on 2026-11-30
 
@@ -32,107 +31,46 @@ cargo build --locked -p dragonfly-client-rdma --features rdma --examples
 cargo test --locked -p dragonfly-client-rdma --features rdma --lib
 ```
 
-## Historical prototype report
+## Reported RXE prototype results
 
-Recorded on **2026-11-17**. This date records the developer's progress report;
-individual test execution dates were not supplied. The results below are
-developer-reported, not a newly executed test run or a complete raw-log archive.
+The [2026-11-17 progress report](https://github.com/dragonflyoss/client/issues/1926#issuecomment-6948343423)
+describes the standalone diagnostic with a Mac ARM64 host, UTM and Ubuntu 24.04
+ARM64 guests using libfabric verbs over Soft-RoCE (RXE).
 
-## Standalone prototype reported on 2026-11-17
-
-The source reviewed for this record is `5cbdaf26c4cbbf138fbe0c404114e3b32429ce78`
-(`feat: finish rdma`). This is a source reference, not confirmation that every
-reported test ran against that exact revision.
-
-- Rust transport crate with a C shim calling libfabric.
-- Public transport: `verbs` provider, connection-oriented `FI_EP_MSG` endpoints.
-- Application control messages: `fi_send` / `fi_recv`.
-- Payload transfer: one-sided RDMA Read using `fi_read` and exported memory-region
-  metadata. Read completion is checked before exposing completed data.
-- Native session handles stay on their owner thread; an async worker provides a
-  bounded submission boundary. Resource budgets limit sessions and registered/
-  reserved allocations.
-- Default exports remain retained until successful endpoint close. Early release
-  is an explicit unsafe API requiring a valid trusted-peer quiescence protocol;
-  its hardware/provider safety is not established by these reported tests.
-
-See [README](README.md) for API, ownership, build and diagnostic instructions.
-This prototype used its own diagnostic wire format. Commit `90c53ac` added the
-application integration described in the [protocol draft](PROTOCOL.md).
-
-## Reported environment and completed functional tests
-
-| Layer | Reported configuration |
+| Scenario | Reported result |
 | --- | --- |
-| Host | Mac, ARM64 |
-| Virtualization | UTM |
-| Guest | Ubuntu 24.04, ARM64 |
-| RDMA device | Soft-RoCE (RXE), used through libfabric verbs |
-| Physical RoCE / InfiniBand NICs | Not used |
+| Two processes in one VM | Verified 16 consecutive 4 MiB Reads (64 MiB total), connection rotation and cleanup. |
+| Two VMs | Verified IP connectivity and RDMA data transfer. Payload sizes and counts were unspecified. |
 
-| Scenario | Reported result | Scope |
-| --- | --- | --- |
-| Two processes inside one Ubuntu VM | RDMA Read passed: 16 consecutive 4 MiB reads, 64 MiB total, with data verification | Single-VM functional validation; 64 MiB is cumulative traffic, not one 64 MiB Read |
-| Single-VM lifecycle testing | Connection rotation and resource cleanup completed | No raw resource-counter series or exact release-mode flags supplied |
-| Two Ubuntu VMs | Bidirectional IP connectivity verified; cross-VM RDMA data transfer completed | Separate from the single-VM 4 MiB x 16 result; cross-VM sizes/counts were not supplied |
+`5cbdaf26` is the prototype source reference. The exact tested revision,
+commands, release-mode flags and raw logs were unspecified. These were
+functional diagnostic runs. Commit `90c53ac` subsequently added the application
+protocol. Physical offload, provider revocation, full-daemon fault behavior
+and performance require separate measurements.
 
-These results establish reported functional progress on virtualized RXE. They do
-not establish physical NIC offload, real-fabric throughput/CPU benefits, complete
-fault coverage, RISC-V64 execution, or Dragonfly end-to-end piece correctness.
-No throughput, latency, CPU, speedup or complete-test-suite pass count is claimed
-by this record.
-
-The same progress and open design questions were posted in
-[client#1926](https://github.com/dragonflyoss/client/issues/1926#issuecomment-6948343423).
-That comment is a progress/discussion record, not raw test evidence or maintainer
-approval of the protocol.
-
-## Evidence to archive
-
-For each completed or future run, retain:
-
-- Exact tested Git commit and local changes, build profile/features, commands on
-  both endpoints, execution date, and process exit codes.
-- Guest kernel, Rust and libfabric versions, selected provider/domain, and RXE
-  configuration. For hardware runs, also record NIC, driver, firmware and link.
-- Whether endpoints are processes in one VM, separate VMs on one Mac, or separate
-  physical hosts; record the applicable VM networking topology.
-- Payload size, request count, seed/data-verification method, timeout, resource
-  limits, and whether the diagnostic's `--release-exports` flag was enabled.
-- Both endpoints' output, including verification, connection rotation, cleanup
-  and resource counters where available. Record failures as well as successes.
-
-Exact tested revisions, command lines, libfabric/kernel versions and raw logs
-have not yet been attached to this document. Populate them from saved outputs or
-an explicitly recorded rerun; example commands in README are not historical logs.
+For each rerun, record the exact revision and local diff, commands and exit
+codes on both endpoints, guest and network topology, kernel, Rust and
+libfabric versions, provider/domain and resource limits. Archive both
+endpoints' output, counters and applicable NIC, driver, firmware and link
+details. Record whether `--release-exports` was enabled for diagnostic runs.
 
 ## Remaining validation and acceptance
 
-1. **Design review.** Review the Vortex adaptation, capability discovery and
-   release rules in [client#2193](https://github.com/dragonflyoss/client/issues/2193).
-   Run the regular, persistent and persistent-cache paths through dfdaemon on
-   the selected verbs deployment.
-2. **Business fault and compatibility tests.** Cover feature/device absence,
-   incompatible capabilities, connection failure, transfer interruption, peer exit,
-   cancellation, storage errors, late writes, terminal errors after the final data
-   block, and bounded retries. Assert final bytes, metadata and notifications;
-   preserve TCP/QUIC behavior.
-3. **Physical hardware.** Validate at least one supported verbs configuration on
-   real RoCEv2 or InfiniBand NICs, including concurrent transfer, timeout, teardown
-   and cleanup. Keep those results separate from RXE results.
-4. **Target architecture.** Confirm the project's RISC-V64 build/link/runtime
-   acceptance scope and test it on the required environment. ARM64 VM results do
-   not establish RISC-V64 support.
-5. **TCP/RDMA comparison.** Use the same servers, data source, network conditions
-   and integrity policy. Cover 64 KiB, 1 MiB, 4 MiB and 16 MiB pieces at 1, 8 and
-   32 concurrent business requests, with at least three independent runs per
-   combination (72 runs for both transports). Agree on a reference workload,
-   such as 4 MiB at concurrency 32, before acceptance measurements. Record useful
-   throughput, latency, both endpoints' CPU/resource use and run-to-run variation.
-   Distinguish transport microbenchmarks from full verified Dragonfly downloads.
-6. **Resource stability.** Exercise repeated downloads, connection reuse/rotation,
-   slow consumers, resource pressure and shutdown. Check bounded resource usage
-   and distinguish expected caches/held leases from cleanup failures.
+- Confirm Vortex adaptation, discovery and release rules in
+  [client#2193](https://github.com/dragonflyoss/client/issues/2193).
+- Validate the regular, persistent and persistent-cache paths, including
+  feature/device absence, incompatible peers, storage errors, late writes,
+  terminal errors after the final block and bounded retries. Use the
+  [full-daemon fault cases](#full-daemon-reference-and-fault-cases) and assert
+  final bytes, metadata and waiter notifications.
+- Run concurrent transfer, timeout, teardown and cleanup on one supported
+  physical RoCEv2 or InfiniBand setup. Check resource usage under repeated
+  transfers, slow consumers and shutdown. Record physical and RXE results
+  separately.
+- Validate full-daemon build, link and runtime on RISC-V64.
+- Run the [Storage matrix](#storage-piece-benchmark) and
+  [full-daemon reference](#full-daemon-reference-and-fault-cases). Keep transport
+  measurements separate from full verified downloads.
 
 The default dfdaemon budget is 256 MiB in each direction. At 32 concurrent
 requests, 4 MiB pieces take 128 MiB and 16 MiB pieces take 512 MiB before control
@@ -169,9 +107,10 @@ target/release/examples/benchmark_peer_pieces run \
   --work-dir /mnt/benchmark > piece-runs.csv 2> piece-summary.log
 ```
 
-The matrix has 72 trials by default. Each download checks the fixture digest
-and uses Storage to verify and persist every piece into a fresh directory.
-Protocol order alternates across repeats. The CSV includes the trial start,
+The default matrix has 72 trials across both protocols, with four piece sizes
+(64 KiB, 1 MiB, 4 MiB and 16 MiB), concurrency 1, 8 and 32, and three repeats.
+Each trial verifies the fixture and persists every piece into a fresh
+directory. Protocol order alternates across repeats. The CSV includes the trial start,
 elapsed time, throughput, per-piece p50 and p95 latency, and downloader CPU
 time. The summary reports mean throughput and population standard deviation.
 Join the uploader CPU and RSS samples against the trial time ranges. Record
@@ -179,8 +118,7 @@ revision, toolchain, provider and domain, system architecture, NIC and
 firmware, link speed and run settings alongside the CSV. The runner fails on a
 transport, checksum or write error, keeping fallback out of the RDMA samples.
 
-The Storage benchmark covers 64 KiB, 1 MiB, 4 MiB and 16 MiB. The current
-`dfget` minimum piece length is 4 MiB. The 64 KiB and 1 MiB results therefore
+The current `dfget` minimum piece length is 4 MiB. The 64 KiB and 1 MiB results
 describe Storage transport behavior.
 
 ## Full-daemon reference and fault cases
@@ -203,7 +141,3 @@ usage under the same filesystem and cache policy.
 | Parent exits during an active Read | The incomplete piece is not published as finished. A subsequent successful parent attempt writes from the start of the piece. |
 | `require` with an incompatible endpoint | The selected parent reports an RDMA failure. No TCP fallback is attempted for that piece. |
 | Simultaneous pieces and shutdown | Resource gauges stay within their directional budgets and cleanup failures remain at zero after the traffic stops. |
-
-Run the physical hardware and RISC-V64 runtime cases in the corresponding
-environments. The prototype's RXE results and software provider tests are
-recorded separately from those acceptance runs.

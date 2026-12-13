@@ -59,7 +59,6 @@ struct Resources {
     read_pool: Vec<RegisteredBuffer>,
     read_pool_bytes: usize,
     reads: Option<ReadWindow<reads::NativeRead>>,
-    spare_reads: Option<ReadWindow<reads::NativeRead>>,
     tx: CompletionQueue,
     rx: CompletionQueue,
     eq: EventQueue,
@@ -72,10 +71,9 @@ struct Resources {
     next_key: u64,
 }
 
-/// Reusable blocking connection. Construct and use on one dedicated thread.
-///
-/// Any failed transaction poisons this session; only try_close is then allowed.
-/// Exported regions remain registered until successful endpoint close.
+/// Blocking connection with one owner. A failed transaction disables further
+/// I/O, but cleanup can still be retried. Exports stay registered until
+/// endpoint close or a successful explicit release.
 pub struct Session {
     inner: Option<Box<Resources>>,
     state: State,
@@ -109,11 +107,9 @@ impl Session {
         }
         let fabric = crate::resource::fabric::fabric_from_info(info.duplicate()?)?;
         let mut session = Self::build(fabric, &info, options.timeout, budget, permit, &mut false)?;
-        check(
-            "fi_connect",
-            unsafe { d7y_rdma_ep_connect(session.resources()?.ep.handle.as_ptr()?, address) },
-            0,
-        )?;
+        check("fi_connect", unsafe {
+            d7y_rdma_ep_connect(session.resources()?.ep.handle.as_ptr()?, address)
+        })?;
         session.wait_connected(deadline)?;
         Ok(session)
     }
@@ -126,11 +122,9 @@ impl Session {
         endpoint_opened: &mut bool,
     ) -> Result<Self, SessionError> {
         // SAFETY: info owns the complete query or CM result, alive throughout setup.
-        check(
-            "validate connection fi_info",
-            unsafe { d7y_rdma_session_validate(info.as_ptr()) },
-            0,
-        )?;
+        check("validate connection fi_info", unsafe {
+            d7y_rdma_session_validate(info.as_ptr())
+        })?;
         let max_size = unsafe { d7y_rdma_session_max_size(info.as_ptr()) };
         if max_size < budget.limits().max_message_size {
             return Err(SessionError::InvalidOptions(
@@ -157,7 +151,6 @@ impl Session {
                 read_pool: Vec::new(),
                 read_pool_bytes: 0,
                 reads: None,
-                spare_reads: None,
                 tx,
                 rx,
                 eq,
@@ -198,11 +191,9 @@ impl Session {
             return Err(SessionError::Timeout("accept"));
         }
         // SAFETY: the endpoint owns this FI_CONNREQ and all its bound resources.
-        check(
-            "fi_accept",
-            unsafe { d7y_rdma_ep_accept(self.resources()?.ep.handle.as_ptr()?) },
-            0,
-        )?;
+        check("fi_accept", unsafe {
+            d7y_rdma_ep_accept(self.resources()?.ep.handle.as_ptr()?)
+        })?;
         self.wait_connected(deadline)
     }
     pub(super) fn wait_connected(&mut self, deadline: Instant) -> Result<(), SessionError> {
@@ -245,8 +236,8 @@ impl Session {
         if self.state != State::Connected {
             return Err(self.invalid_state("start transaction"));
         }
-        let outer = self.deadline.is_none();
         let previous = self.deadline;
+        // Nested calls, including control messages, cannot extend the request budget.
         let deadline = previous.map_or(requested, |existing| existing.min(requested));
         self.deadline = Some(deadline);
         let mut result = if Instant::now() >= deadline {
@@ -276,11 +267,7 @@ impl Session {
         if result.is_err() {
             self.state = State::Failed;
         }
-        if outer {
-            self.deadline = None;
-        } else {
-            self.deadline = previous;
-        }
+        self.deadline = previous;
         result
     }
     /// Send one bounded control message, reusing the registration after completion.
@@ -299,7 +286,7 @@ impl Session {
             };
             buffer.data_mut()?[..message.len()].copy_from_slice(message);
             let (buffer, _) =
-                session.transfer(buffer, Kind::Send, 0, 0, message.len(), Progress::default())?;
+                session.transfer(buffer, message.len(), false, Progress::default())?;
             session.resources_mut()?.send_buffer = Some(buffer);
             Ok(())
         })
@@ -330,7 +317,7 @@ impl Session {
             Some(buffer) => buffer,
             None => self.register(zeroed(limit)?, false)?,
         };
-        let (buffer, length) = self.transfer(buffer, Kind::Receive, 0, 0, limit, progress)?;
+        let (buffer, length) = self.transfer(buffer, limit, true, progress)?;
         let mut bytes = zeroed(length)?;
         bytes.copy_from_slice(&buffer.data()?[..length]);
         self.resources_mut()?.receive_buffer = Some(buffer);
@@ -411,25 +398,24 @@ impl Session {
         Ok(ExportedRegion { id, region })
     }
 
-    /// Legacy export: retained until successful endpoint close.
+    /// Exports a region without a release ID. The registration lasts until
+    /// the endpoint closes successfully.
     #[tracing::instrument(level = "debug", skip_all, fields(bytes = data.len()))]
     pub fn export(&mut self, data: Vec<u8>) -> Result<RemoteRegion, SessionError> {
         self.export_tracked(data).map(|export| export.region)
     }
 
-    /// Deregister one quiescent export and return its allocation to the bounded
-    /// cache. Returns false for a duplicate release in this session. Unknown,
-    /// future and cross-session identities are errors, with no resource changes.
-    /// A failed native close retains the MR, bytes and permit for retry, and
-    /// poisons data operations. Release/try_close may still retry cleanup.
+    /// Deregisters a quiescent export and returns its allocation to the cache.
+    /// A duplicate release returns `false`. IDs outside this session's issued
+    /// range are errors. Failed deregistration retains the MR, bytes and permit
+    /// for retry and disables further I/O.
     ///
     /// # Safety
-    /// All peers must have completed every operation targeting this export and
-    /// must never use its old address/key again. An acknowledgement is sufficient
-    /// only under an enforced, trusted-peer protocol providing those guarantees.
-    /// A timeout, checksum, generation field, or local Send completion alone is
-    /// not proof. Validate provider revocation/key reuse before opting into this
-    /// path. Otherwise retain exports and rotate the connection instead.
+    /// Every peer must have completed all operations targeting the export and
+    /// discarded its address and key. A release message provides this guarantee
+    /// only under a trusted peer protocol. Validate provider key revocation and
+    /// reuse behavior before using early release. Otherwise retain the export
+    /// until endpoint close.
     pub unsafe fn release_export(&mut self, id: ExportId) -> Result<bool, SessionError> {
         if !matches!(self.state, State::Connected | State::Failed) {
             return Err(self.invalid_state("release export"));
@@ -472,10 +458,8 @@ impl Session {
     fn transfer(
         &mut self,
         buffer: RegisteredBuffer,
-        kind: Kind,
-        address: u64,
-        key: u64,
         length: usize,
+        receive: bool,
         mut progress: Progress<'_>,
     ) -> Result<(RegisteredBuffer, usize), SessionError> {
         let r = self.inner.as_mut().ok_or(SessionError::InvalidState {
@@ -494,7 +478,7 @@ impl Session {
         r.pending = Some(PendingOperation {
             buffer,
             context,
-            kind,
+            kind: if receive { Kind::Receive } else { Kind::Send },
         });
         let deadline = self.deadline.ok_or(SessionError::InvalidState {
             operation: "transfer",
@@ -510,24 +494,23 @@ impl Session {
             })?;
             let ep = r.ep.handle.as_ptr()?;
             let data = p.buffer.pointer()?;
-            let size = length;
             let desc = p.buffer.descriptor()?;
             let context = p.context.pointer();
             // SAFETY: pending owns a fixed allocation, its live MR and stable
             // context. length never exceeds this allocation. Ownership remains
-            // installed on submission error, timeout and every incomplete read.
+            // installed on submission error, timeout and incomplete transfer.
             let code = unsafe {
-                match kind {
-                    Kind::Send => d7y_rdma_post_send(ep, data, size, desc, context),
-                    Kind::Receive => d7y_rdma_post_recv(ep, data, size, desc, context),
-                    Kind::Read => d7y_rdma_post_read(ep, data, size, desc, address, key, context),
+                if receive {
+                    d7y_rdma_post_recv(ep, data, length, desc, context)
+                } else {
+                    d7y_rdma_post_send(ep, data, length, desc, context)
                 }
             };
             if code == 0 {
                 break;
             }
             if unsafe { d7y_rdma_is_again(code) } == 0 {
-                check("post transfer", code, 0)?;
+                check("post transfer", code)?;
             }
             // Poll both CQs to drive manual progress even when submission is
             // backpressured. Nothing has been submitted for this context yet.
@@ -592,11 +575,10 @@ impl Session {
             return Ok(());
         };
         self.state = State::Failed;
-        // shutdown alone is insufficient: providers may discard pending ops
-        // without completions. Keep all allocations until close succeeds.
+        // Keep pending buffers and contexts until endpoint close succeeds.
+        // Shutdown does not establish completion of posted operations.
         if let Ok(ep) = r.ep.handle.as_ptr() {
-            // SAFETY: shutdown only requests quiescence. All registered memory
-            // and contexts remain owned until the following endpoint close.
+            // SAFETY: the endpoint and its dependencies are still live.
             let code = unsafe { d7y_rdma_ep_shutdown(ep) };
             if code < 0 {
                 tracing::debug!(code, "RDMA shutdown failed; attempting endpoint close");
@@ -629,7 +611,6 @@ impl Session {
             }
         }
         r.reads.take();
-        r.spare_reads.take();
         for buffer in &mut r.read_pool {
             buffer.try_close()?;
         }

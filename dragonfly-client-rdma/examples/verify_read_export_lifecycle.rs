@@ -14,20 +14,9 @@
  * limitations under the License.
  */
 
-//! Verify RDMA Read correctness and exported-memory lifecycle across two hosts.
-//!
-//! - Negotiate exported regions through control messages, perform Reads, and
-//!   compare every byte against deterministic test data.
-//! - Use --requests to exercise connection reuse. Lower the server registration
-//!   budget to exercise rotation and reconnection before budget exhaustion.
-//! - Enable --release-exports on the server to exercise trusted-peer
-//!   RELEASE/RELEASED handshakes, deregistration, and allocation cache reuse.
-//!   By default, exports remain registered until the connection closes.
-//! - Print VERIFIED, byte counts, checksums, and server resource counters, then
-//!   explicitly close connection and listener resources.
-//! - Requires Linux, --features rdma, and reachable verbs interfaces on both
-//!   hosts. This manual diagnostic measures no throughput and provides neither
-//!   production authentication nor safe release guarantees for arbitrary peers.
+//! Verify Read data, connection rotation and export cleanup on trusted verbs
+//! peers. Exports stay registered until close unless the server runs with
+//! `--release-exports`.
 
 mod read_export_protocol;
 use dragonfly_client_rdma::{Listener, Session, SessionError, SessionOptions, MAX_TRANSFER_SIZE};
@@ -99,10 +88,8 @@ fn serve(
             return Err(SessionError::Protocol("release does not match export"));
         }
         if release_exports {
-            // SAFETY: opt-in diagnostic for trusted peers only. Its matching
-            // client waits for successful Read completion before RELEASE, never
-            // pipelines reads, and discards the address/key after this request.
-            // This is not a safe reclamation protocol for arbitrary peers.
+            // SAFETY: the trusted diagnostic client waits for Read completion
+            // before RELEASE and discards the address and key.
             unsafe {
                 session.release_export(export.id)?;
             }

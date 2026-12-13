@@ -58,6 +58,7 @@ int d7y_rdma_session_query(const char *provider, const char *domain, const char 
     hints->mode = SESSION_MODE;
     hints->ep_attr->type = FI_EP_MSG;
     hints->domain_attr->mr_mode = SESSION_MR;
+    /* Each accepted connection has an exclusive domain and queues. */
     hints->domain_attr->threading = FI_THREAD_DOMAIN;
     hints->fabric_attr->prov_name = strdup(provider);
     if (domain)

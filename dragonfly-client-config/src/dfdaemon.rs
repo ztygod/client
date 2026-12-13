@@ -1037,7 +1037,7 @@ pub enum RdmaMode {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Rdma {
-    /// Enables RDMA for peer downloads and permits serving when listen_addr is set.
+    /// Controls RDMA selection and TCP fallback for peer downloads.
     pub mode: RdmaMode,
 
     /// The local RDMA address advertised to peer clients after binding.
@@ -1046,7 +1046,7 @@ pub struct Rdma {
     /// Optional libfabric domain for the local RDMA interface.
     pub domain: Option<String>,
 
-    /// Deadline for an RDMA transfer, including control messages and release.
+    /// RDMA request budget, including worker queue time and release confirmation.
     #[serde(with = "humantime_serde")]
     pub timeout: Duration,
 

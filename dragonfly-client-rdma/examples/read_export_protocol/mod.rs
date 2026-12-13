@@ -14,20 +14,12 @@
  * limitations under the License.
  */
 
-//! Versioned diagnostic protocol and validation for verify_read_export_lifecycle.
-//!
-//! - Encode and decode requests, export metadata, RELEASE/RELEASED, connection
-//!   rotation, and final acknowledgements.
-//! - Validate frame versions, types, reserved fields, export identities, and
-//!   remote-region bounds.
-//! - Generate deterministic payloads with byte comparisons and diagnostic checksums.
-//! - Unit tests cover protocol round trips, invalid frames/bounds, and corruption.
-//! - RELEASE is a trusted client's promise that Reads have completed and the old
-//!   address/key will never be reused. These messages are not the production
-//!   Dragonfly piece protocol and provide no peer authentication.
+//! Diagnostic wire format for `verify_read_export_lifecycle`. RELEASE relies on
+//! a trusted client completing its Reads and discarding the address and key.
 
-pub use dragonfly_client_rdma::MAX_TRANSFER_SIZE;
-use dragonfly_client_rdma::{ExportId, ExportedRegion, RemoteRegion, SessionError};
+use dragonfly_client_rdma::{
+    ExportId, ExportedRegion, RemoteRegion, SessionError, MAX_TRANSFER_SIZE,
+};
 pub const FRAME_SIZE: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

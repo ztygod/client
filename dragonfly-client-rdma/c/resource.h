@@ -28,4 +28,3 @@ int d7y_rdma_close(void *resource);
 void *d7y_rdma_dup_info(const void *info);
 
 #endif
-

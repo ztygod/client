@@ -16,7 +16,7 @@
 
 use std::ffi::{c_char, c_int, c_void};
 
-/// Stable snapshot shared with c/probe.h; all pointers borrow from an InfoList.
+/// Matches the layout in `c/probe.h`. String pointers borrow the query result.
 #[repr(C)]
 #[derive(Default)]
 pub(crate) struct RawInfo {
@@ -38,7 +38,8 @@ pub(crate) struct RawInfo {
     pub(super) remote_communication: u8,
 }
 
-/// Stable CQ batch ABI shared with c/transfer.h.
+/// Matches the CQ entry layout in `c/transfer.h`. Context pointers identify
+/// operations without transferring ownership.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RawCompletion {
@@ -47,6 +48,7 @@ pub(crate) struct RawCompletion {
     pub(crate) flags: u64,
 }
 
+// The shim defines the libfabric layouts. Rust owns the handles and posted buffers.
 unsafe extern "C" {
     pub(crate) fn d7y_rdma_fabric_open(info: *const c_void, result: *mut *mut c_void) -> c_int;
     pub(crate) fn d7y_rdma_domain_open(
@@ -141,15 +143,6 @@ unsafe extern "C" {
         address: u64,
         key: u64,
         context: *mut c_void,
-    ) -> c_int;
-    pub(crate) fn d7y_rdma_cq_poll(
-        cq: *mut c_void,
-        context: *mut *mut c_void,
-        length: *mut usize,
-        flags: *mut u64,
-        provider_error: *mut c_int,
-        diagnostic: *mut c_char,
-        diagnostic_size: usize,
     ) -> c_int;
     pub(crate) fn d7y_rdma_cq_poll_many(
         cq: *mut c_void,

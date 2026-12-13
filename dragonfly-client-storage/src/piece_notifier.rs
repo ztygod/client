@@ -37,6 +37,7 @@ pub(crate) struct PieceNotifier {
 struct InFlightPiece {
     notifier: Arc<Notify>,
     writes: usize,
+    // The download ended, but outstanding writes still prevent a new claim.
     release_pending: bool,
 }
 

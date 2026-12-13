@@ -16,26 +16,16 @@
 
 //! Read admission, native-free completed leases and bounded completion tracking.
 
-use crate::{Limits, SessionError};
+#[cfg(any(test, all(target_os = "linux", feature = "rdma")))]
+use crate::Limits;
+use crate::SessionError;
 use std::ops::Deref;
 use std::sync::Arc;
 
-pub(crate) const MAX_READ_WINDOW: usize = 64;
-pub(crate) const MAX_READ_BATCH: usize = 65_536;
+#[cfg(any(test, all(target_os = "linux", feature = "rdma")))]
+const MAX_READ_WINDOW: usize = 64;
 
 /// Bounds submitted Reads. Registered/leased buffers have separate pool limits.
-///
-/// ```no_run
-/// use dragonfly_client_rdma::{ReadOptions, RemoteRegion, SessionError, SessionWorker};
-/// # async fn example(worker: &mut SessionWorker, regions: Vec<RemoteRegion>) -> Result<(), SessionError> {
-/// let mut stream = worker.read_stream(regions, ReadOptions::default()).await?;
-/// while let Some(completed) = stream.next().await? {
-///     // Consume or hand off this native-free lease, then drop it to return capacity.
-///     std::hint::black_box((completed.index, completed.data.as_slice()));
-/// }
-/// # Ok(())
-/// # }
-/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct ReadOptions {
     pub max_in_flight: usize,
@@ -49,6 +39,7 @@ impl Default for ReadOptions {
         }
     }
 }
+#[cfg(any(test, all(target_os = "linux", feature = "rdma")))]
 impl ReadOptions {
     pub(crate) fn validate(&self, limits: &Limits) -> Result<(), SessionError> {
         if self.max_in_flight == 0
@@ -117,13 +108,6 @@ impl std::fmt::Debug for CompletedRead {
             .field("length", &self.length)
             .finish_non_exhaustive()
     }
-}
-
-/// A batch completion; index refers to the original region list, not CQ order.
-#[derive(Debug)]
-pub struct ReadCompletion {
-    pub index: usize,
-    pub data: CompletedRead,
 }
 
 #[cfg_attr(not(all(target_os = "linux", feature = "rdma")), allow(dead_code))]

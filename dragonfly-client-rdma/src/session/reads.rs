@@ -19,8 +19,10 @@
 
 use super::*;
 use crate::resource::completion::operation::{Completion, CQ_BATCH_SIZE};
-use crate::session::read::{ReadWindow, MAX_READ_BATCH};
+use crate::session::read::ReadWindow;
 use crate::{CompletedRead, ReadOptions};
+
+const MAX_READ_BATCH: usize = 65_536;
 
 pub(super) struct NativeRead {
     pub(super) buffer: RegisteredBuffer,
@@ -33,7 +35,7 @@ pub(super) struct NativeRead {
 impl Session {
     /// Read into a reusable registration and synchronously consume its bytes.
     /// The callback cannot retain the slice. Slow callbacks block owner progress;
-    /// use read_lease or SessionWorker::read_stream for asynchronous consumers.
+    /// use read_lease for asynchronous consumers.
     pub fn read_with<T>(
         &mut self,
         region: RemoteRegion,
@@ -64,7 +66,6 @@ impl Session {
     }
 
     /// Read owned bytes for callers that need a copy independent of the pool.
-    /// Existing behavior is preserved; read_with/read_lease avoid this copy.
     #[tracing::instrument(level = "debug", skip_all, fields(bytes = region.length))]
     pub fn read(&mut self, region: RemoteRegion) -> Result<Vec<u8>, SessionError> {
         self.read_with(region, |data| {
@@ -85,26 +86,8 @@ impl Session {
         options: ReadOptions,
         consume: impl FnMut(usize, CompletedRead) -> Result<(), SessionError>,
     ) -> Result<(), SessionError> {
-        self.read_many_until(
-            Instant::now() + self.timeout,
-            regions,
-            options,
-            consume,
-            || false,
-        )
-    }
-
-    pub(crate) fn read_many_until(
-        &mut self,
-        deadline: Instant,
-        regions: &[RemoteRegion],
-        options: ReadOptions,
-        consume: impl FnMut(usize, CompletedRead) -> Result<(), SessionError>,
-        cancelled: impl Fn() -> bool,
-    ) -> Result<(), SessionError> {
-        let drained_cancel = self.transaction_until(deadline, |session| {
-            session.drive_reads(regions, options, consume, cancelled)
-        })?;
+        let drained_cancel =
+            self.transaction(|session| session.drive_reads(regions, options, consume))?;
         if drained_cancel {
             Err(SessionError::Cancelled)
         } else {
@@ -130,7 +113,6 @@ impl Session {
         regions: &[RemoteRegion],
         options: ReadOptions,
         mut consume: impl FnMut(usize, CompletedRead) -> Result<(), SessionError>,
-        cancelled: impl Fn() -> bool,
     ) -> Result<bool, SessionError> {
         options.validate(self.resources()?.budget.limits())?;
         if regions.len() > MAX_READ_BATCH {
@@ -167,14 +149,10 @@ impl Session {
                 .map_err(|_| SessionError::Allocation {
                     bytes: additional.saturating_mul(std::mem::size_of::<RegisteredBuffer>()),
                 })?;
-            let window = match r.spare_reads.take() {
-                Some(mut window) => {
-                    window.prepare(options)?;
-                    window
-                }
-                None => ReadWindow::new(options)?,
-            };
-            r.reads = Some(window);
+            match r.reads.as_mut() {
+                Some(window) => window.prepare(options)?,
+                None => r.reads = Some(ReadWindow::new(options)?),
+            }
         }
         let deadline = self
             .deadline
@@ -184,7 +162,6 @@ impl Session {
         let mut progress = Progress::default();
         let mut completions = [Completion::default(); CQ_BATCH_SIZE];
         loop {
-            draining |= cancelled();
             if draining {
                 // EAGAIN means this operation was not accepted. Its context and
                 // allocation can return to the pool without a CQ completion.
@@ -200,8 +177,6 @@ impl Session {
                 }
             }
             if self.window()?.is_empty() && (draining || next == regions.len()) {
-                let r = self.resources_mut()?;
-                r.spare_reads = r.reads.take();
                 return Ok(draining);
             }
             if Instant::now() >= deadline {
@@ -283,7 +258,7 @@ impl Session {
                 } else if unsafe { d7y_rdma_is_again(code) } != 0 {
                     break;
                 } else {
-                    check("post pipelined Read", code, 0)?;
+                    check("post pipelined Read", code)?;
                 }
             }
             // Drain both queues for manual-progress providers. Errors keep every
@@ -317,11 +292,11 @@ impl Session {
                         });
                     }
                     let entry = self.window_mut()?.take(event.context as usize)?;
+                    // The matching successful CQ entry ends the provider's write
+                    // to this buffer, so it can be shared as an immutable lease.
                     let lease = entry.value.buffer.completed(entry.length)?;
                     let index = entry.value.index;
                     self.resources_mut()?.read_pool.push(entry.value.buffer);
-                    // entry.value.context drops only after confirmed completion.
-                    draining |= cancelled();
                     if !draining {
                         match consume(index, lease) {
                             Ok(()) => {}
@@ -332,8 +307,6 @@ impl Session {
                 }
             }
             if self.window()?.is_empty() && (draining || next == regions.len()) {
-                let r = self.resources_mut()?;
-                r.spare_reads = r.reads.take();
                 return Ok(draining);
             }
             Self::check_peer(self.resources()?)?;

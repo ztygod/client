@@ -44,7 +44,7 @@ use vortex_protocol::tlv::{
 const ACCEPT_INTERVAL: Duration = Duration::from_millis(100);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The storage RDMA server. The listener and each accepted session have native owners.
+/// Serves piece exports to trusted peers using one native owner per connection.
 pub struct RdmaServer {
     storage: Arc<Storage>,
     upload_bandwidth_limiter: Arc<RateLimiter>,
@@ -244,8 +244,9 @@ impl RdmaServer {
         if session.receive()? != release {
             return Err(SessionError::Protocol("invalid RDMA release"));
         }
-        // SAFETY: this listener serves trusted peers. The client sends this exact
-        // release only after the Read completes and never reuses the old key.
+        // SAFETY: deployment must restrict this listener to trusted peers.
+        // The client sends Release after matching Read completion and discards
+        // the address and key. The export ID only correlates the reply.
         unsafe { session.release_export(export.id)? };
         session.send(&release)?;
         Ok(Some(piece.length))

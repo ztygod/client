@@ -44,8 +44,7 @@ pub(super) const NATIVE: Api = Api {
 
 pub(crate) type OwnedHandle = Arc<Handle>;
 
-/// No Clone or raw-handle access is exposed to callers. A child owns a strong
-/// parent reference, so even dropping public wrappers in the wrong order is safe.
+/// A native handle owns its dependencies until its close succeeds.
 pub(crate) struct Handle {
     raw: Option<NonNull<c_void>>,
     dependencies: Vec<OwnedHandle>,
@@ -130,9 +129,8 @@ impl Handle {
 impl Drop for Handle {
     fn drop(&mut self) {
         if let Err(error) = self.close() {
-            // Drop cannot report failure to the caller. Keep the dependency chain
-            // alive if the provider fails to release a child; closing its parent
-            // would violate libfabric's lifetime contract. No panic during unwind.
+            // A failed close can leave the child live. Keep its dependencies
+            // alive because the provider may still use them.
             tracing::error!(resource = self.kind, %error, "libfabric resource cleanup failed");
             std::mem::forget(self.info.take());
             for dependency in self.dependencies.drain(..) {

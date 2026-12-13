@@ -1,10 +1,9 @@
 # RDMA piece protocol v1
 
-This document records the implementation for OSPP 2672e0087 and the decisions
-open in [client#2193](https://github.com/dragonflyoss/client/issues/2193).
-The [tagged messaging RFC](https://github.com/dragonflyoss/design/pull/21)
-proposes a different control and data path. The wire format below is a
-candidate for design review.
+This wire format is under review in
+[client#2193](https://github.com/dragonflyoss/client/issues/2193). The
+[tagged messaging RFC](https://github.com/dragonflyoss/design/pull/21)
+proposes a separate transport.
 
 ## Discovery and selection
 
@@ -15,20 +14,20 @@ numeric socket address, including the port and IPv6 brackets when needed. The
 version in the header identifies the wire format and the verbs provider.
 Scheduler and `dragonfly-api` messages keep their existing fields.
 
-The downloader checks the local libfabric configuration and uses this endpoint
-only for a parent that advertised the v1 header. Older peers continue to use
+The downloader probes for a local verbs candidate at startup. It uses the
+RDMA path only for a parent that advertised the v1 header. Session setup
+validates the address-specific libfabric result. Older peers continue to use
 the existing piece-sync response fields. A peer using `prefer` uses the
 selected parent's advertised TCP storage address when RDMA is unavailable or
 when an RDMA transfer or digest check fails. The TCP retry starts from byte
-zero of the piece and happens once per parent. The scheduler may try another
-parent afterwards. A peer using `require` reports the RDMA failure for that
-parent.
+zero of the piece. Each RDMA attempt can cause one TCP retry. A peer using
+`require` reports the RDMA failure for that attempt without TCP fallback.
 
 ## Message sequence
 
-Each connection uses `FI_EP_MSG` and has one active piece transaction. Send
-and receive operations carry one control frame each. Integers in the RDMA
-fields use network byte order.
+Each `FI_EP_MSG` connection has one active piece transaction. Each `fi_send`
+and `fi_recv` carries one control frame. Integers in the RDMA fields use network
+byte order. The downloader fetches the payload with one-sided `fi_read`.
 
 | Direction | Frame | Contents |
 | --- | --- | --- |
@@ -51,9 +50,10 @@ frames are incompatible with a TCP or QUIC Vortex connection.
 The uploader reserves its memory budget before filling a buffer and registering
 its contents. The trusted downloader sends Release only after its Read
 completes and stops using the old address and key. A timeout or disconnect
-without Release retains the export until the native endpoint closes. The
-libfabric worker retains local buffers for pending operations until completion
-or endpoint teardown. A failed native transaction is discarded from the pool.
+without Release retains the export until the endpoint closes successfully.
+Pending local buffers and contexts are retained until matching completion or
+successful endpoint close. A failed native transaction bypasses the idle pool.
+TCP fallback can begin while the failed worker is still closing its session.
 
 Missing or invalid responses, Read failures and release acknowledgement
 failures reach the caller before any RDMA payload is written. If a completed
@@ -62,8 +62,6 @@ claim is held while TCP overwrites that range. A stream failure drains its
 queued file write before the caller can retry. Local storage errors are
 returned through the normal piece failure path.
 
-Run the listener on the trusted peer network. The v1 design relies on the
-requesting peer obeying the release contract and on validation of the provider
-under the chosen deployment conditions. Transport choice, the byte layout,
-the capability discovery location and the release contract are review items
-tracked in [client#2193](https://github.com/dragonflyoss/client/issues/2193).
+Restrict the listener to a trusted peer network. The release ID correlates
+control messages. Early deregistration requires the peer to honor the release
+contract and validation of key revocation and reuse on the target provider.

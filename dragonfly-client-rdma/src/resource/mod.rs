@@ -16,9 +16,8 @@
 
 //! Owned libfabric resources and platform-independent resource options.
 //!
-//! Children keep their parents alive with reference counting. Handles deliberately
-//! implement neither Send nor Sync: provider threading requirements are not yet
-//! integrated with Dragonfly's asynchronous execution model.
+//! Children keep their native dependencies alive. Public handles are neither
+//! `Send` nor `Sync`. Sessions are used by one owner at a time.
 
 #[cfg(not(all(target_os = "linux", feature = "rdma")))]
 use crate::UnavailableReason;
@@ -90,19 +89,6 @@ impl RdmaResources {
         })
     }
 
-    pub fn fabric(&self) -> &Fabric {
-        &self.fabric
-    }
-    pub fn domain(&self) -> &Domain {
-        &self.domain
-    }
-    pub fn tx_cq(&self) -> &CompletionQueue {
-        &self.tx_cq
-    }
-    pub fn rx_cq(&self) -> &CompletionQueue {
-        &self.rx_cq
-    }
-
     /// Explicitly closes CQs, then Domain, then Fabric, stopping on error.
     /// Already closed resources are skipped on a subsequent retry.
     pub fn try_close(&mut self) -> Result<(), ResourceError> {
@@ -116,7 +102,7 @@ impl RdmaResources {
 #[cfg(all(test, not(all(target_os = "linux", feature = "rdma"))))]
 mod tests {
     use super::*;
-    use crate::{EndpointType, ReadCapabilities};
+    use crate::ReadCapabilities;
 
     #[test]
     fn creation_reports_platform_or_feature_unavailability() {
@@ -124,7 +110,6 @@ mod tests {
             provider: "verbs".to_owned(),
             domain: "mlx5_0".to_owned(),
             device: None,
-            endpoint_type: EndpointType::Message,
             capabilities: ReadCapabilities {
                 messaging: true,
                 rma: true,

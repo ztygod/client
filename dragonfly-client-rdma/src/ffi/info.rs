@@ -16,8 +16,8 @@
 
 use super::raw::*;
 use crate::{
-    EndpointType, ProbeError, ProbeOptions, ProbeResult, RdmaCapability, ReadCapabilities,
-    ResourceError, UnavailableReason,
+    ProbeError, ProbeOptions, ProbeResult, RdmaCapability, ReadCapabilities, ResourceError,
+    UnavailableReason,
 };
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr;
@@ -48,7 +48,11 @@ pub(crate) fn error_message(code: c_int) -> String {
     }
 }
 
-/// Copies a nullable string while its parent fi_info list is still alive.
+/// Copies a nullable string from the shim.
+///
+/// # Safety
+/// A non-null pointer must reference a readable NUL-terminated string for the
+/// duration of this call.
 unsafe fn copy_string(value: *const c_char) -> Option<String> {
     if value.is_null() {
         None
@@ -107,11 +111,11 @@ fn visit_candidates(
         if code != 0 {
             return Err(libfabric_error("decode fi_info", code));
         }
-        // SAFETY: cursor points into the list owned by the guard.
         let entry = cursor;
+        // SAFETY: cursor points into the list owned by the guard.
         cursor = unsafe { d7y_rdma_next_info(cursor) };
 
-        // SAFETY: all strings are copied before list is dropped.
+        // SAFETY: non-null fields point to NUL-terminated strings in the live list.
         let (provider, domain, device) = unsafe {
             (
                 copy_string(raw.provider),
@@ -153,7 +157,6 @@ fn visit_candidates(
                 provider,
                 domain,
                 device: device.filter(|value| !value.is_empty()),
-                endpoint_type: EndpointType::Message,
                 capabilities,
                 raw_capabilities: raw.capabilities,
                 mode: raw.mode,
@@ -184,13 +187,14 @@ pub(crate) fn probe(options: &ProbeOptions) -> Result<ProbeResult, ProbeError> {
     }
 }
 
-/// Owns a single fi_dupinfo result, including addresses absent from the public snapshot.
+/// Owns native query or connection-request info, including addresses and CM handles.
 pub(crate) struct SelectedInfo {
     list: InfoList,
 }
 
 impl SelectedInfo {
     pub(crate) fn duplicate(&self) -> Result<Self, ResourceError> {
+        // SAFETY: self keeps the input live for the duplication call.
         let raw = unsafe { d7y_rdma_dup_info(self.as_ptr()) };
         if raw.is_null() {
             return Err(ResourceError::Allocation {
@@ -200,7 +204,8 @@ impl SelectedInfo {
         Ok(unsafe { Self::from_raw(raw) })
     }
     /// # Safety
-    /// `raw` must be an exclusively owned fi_getinfo/fi_dupinfo/CM event result.
+    /// `raw` must be a non-null, uniquely owned `fi_info` allocation that can
+    /// be freed with `fi_freeinfo`. Do not pass a borrowed entry from a live list.
     pub(crate) unsafe fn from_raw(raw: *mut c_void) -> Self {
         Self {
             list: InfoList(raw),
@@ -265,7 +270,7 @@ pub(crate) fn query_session(
     };
     // Adopt even a partial native result so failures cannot leak query memory.
     let info = (!result.is_null()).then(|| unsafe { SelectedInfo::from_raw(result) });
-    crate::error::check("fi_getinfo(session)", code, 0)?;
+    crate::error::check("fi_getinfo(session)", code)?;
     info.ok_or(crate::SessionError::Protocol(
         "query returned no connection info",
     ))
@@ -288,7 +293,6 @@ mod tests {
         for candidate in candidates {
             assert_eq!(candidate.provider, "tcp");
             assert!(!candidate.domain.is_empty());
-            assert_eq!(candidate.endpoint_type, EndpointType::Message);
             assert!(candidate.capabilities.is_supported());
         }
     }
