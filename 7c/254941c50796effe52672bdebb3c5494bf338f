@@ -1,0 +1,83 @@
+dragonfly-client-core/src/error/mod.rs
+  s_6b2050e74ff9ec::t_6028d89de5b66e 37-40
+dragonfly-client-storage/src/server/rdma.rs
+  s_6b2050e74ff9ec::t_e7cb0d94abffe9 156-157,177,190-198
+  s_6b2050e74ff9ec::t_a517704f71598f 238-239
+  s_6b2050e74ff9ec::t_59e43cb3dd3c48 240
+dragonfly-client-rdma/VALIDATION.md
+  s_6b2050e74ff9ec::t_5173262f9c497e 38-44
+  s_6b2050e74ff9ec::t_5ac8886b24c314 211
+  s_6b2050e74ff9ec::t_bb86a19dce200e 45-62
+  s_6b2050e74ff9ec::t_9240ed8489d41c 63-68
+  s_6b2050e74ff9ec::t_c262307e35a85e 22-26,36-37,69-104
+  s_6b2050e74ff9ec::t_17ebe27fcfc420 105
+.github/workflows/release.yml
+  s_6b2050e74ff9ec::t_c898fb38444798 83,87,90-97
+dragonfly-client/src/resource/piece.rs
+  s_6b2050e74ff9ec::t_ee6e4921f8a219 1244-1253
+  s_6b2050e74ff9ec::t_6028d89de5b66e 34,1096,1102-1110,1113-1114,1120-1122,1127,1156,1159,1178,1191,1202
+  s_6b2050e74ff9ec::t_ac286d10d159ce 1500-1504
+  s_6b2050e74ff9ec::t_c548612227a0d5 1099,1111-1112,1123-1126,1128-1131,1384-1386,1412,1434,1440-1442,1461-1463,1466-1467,1570-1571,1576,1583-1585
+  s_6b2050e74ff9ec::t_a4db3d5147d3d4 1387-1411,1413-1433,1468-1469,1471-1472,1491-1495,1511,1513-1520,1522,1577-1582
+  s_6b2050e74ff9ec::t_0098f4cd315ddd 1546
+  s_6b2050e74ff9ec::t_d547d1b51ffedf 1443,1474,1478
+  s_6b2050e74ff9ec::t_7e4a2c54772915 1496-1497,1505,1572-1573,1575
+  s_6b2050e74ff9ec::t_da12300fdde355 1439,1444-1460,1464,1475-1477,1479-1485
+  s_6b2050e74ff9ec::t_c2c2e9b79605c9 1498-1499,1506-1510,1512,1521,1524,1543-1545,1547-1553,1574
+  s_6b2050e74ff9ec::t_23cfdfbc27bbb9 1435-1438
+dragonfly-client-rdma/src/limits.rs
+  s_6b2050e74ff9ec::t_6028d89de5b66e 55,70
+dragonfly-client-rdma/src/worker.rs
+  s_6b2050e74ff9ec::t_286f19ff365827 153-174,176-214
+  s_6b2050e74ff9ec::t_a517704f71598f 175
+  s_6b2050e74ff9ec::t_86f521ef33b1dd 151-152
+dragonfly-client-rdma/README.md
+  s_6b2050e74ff9ec::t_da12300fdde355 68-69
+  s_6b2050e74ff9ec::t_bb86a19dce200e 36-37
+  s_6b2050e74ff9ec::t_23a00d52b256f3 14,32,42-44,47-50
+  s_6b2050e74ff9ec::t_ee6e4921f8a219 70-73,75
+  s_6b2050e74ff9ec::t_738d834e978ae4 51
+  s_6b2050e74ff9ec::t_d01c042add19c3 84-86
+dragonfly-client/src/bin/dfdaemon/main.rs
+  s_6b2050e74ff9ec::t_6028d89de5b66e 268
+dragonfly-client-rdma/PROTOCOL.md
+  s_6b2050e74ff9ec::t_ee6e4921f8a219 20-25
+  s_6b2050e74ff9ec::t_23a00d52b256f3 68-79
+.github/workflows/docker.yml
+  s_6b2050e74ff9ec::t_c898fb38444798 76
+dragonfly-client/src/resource/piece_collector.rs
+  s_6b2050e74ff9ec::t_ee6e4921f8a219 1051,1062
+ci/Dockerfile
+  s_6b2050e74ff9ec::t_23a00d52b256f3 1
+  s_6b2050e74ff9ec::t_5d7bfe87b922c6 73-75
+  s_6b2050e74ff9ec::t_c898fb38444798 6,48-49,60,63
+dragonfly-client-storage/src/client/rdma.rs
+  s_6b2050e74ff9ec::t_6028d89de5b66e 232-235
+  s_6b2050e74ff9ec::t_e7cb0d94abffe9 205-215
+  s_6b2050e74ff9ec::t_252ad11473fac6 228
+dragonfly-client-storage/src/rdma.rs
+  s_6b2050e74ff9ec::t_c548612227a0d5 19
+  s_6b2050e74ff9ec::t_30629eefe84cdd 61-62
+dragonfly-client-rdma/src/session/reads.rs
+  s_6b2050e74ff9ec::t_617c2f4b07bff6 36-50
+dragonfly-client-rdma/src/session/tests.rs
+  s_6b2050e74ff9ec::t_8d9f381a6badc2 653-663,666-671
+dragonfly-client-rdma/src/session/unsupported.rs
+  s_6b2050e74ff9ec::t_418c2124f677d4 136-138
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "7c254941c50796effe52672bdebb3c5494bf338f",
+  "prompts": {},
+  "sessions": {
+    "s_6b2050e74ff9ec": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26e18-1352-78b1-9092-680ff0e8867a",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "ztygod <2739022972@qq.com>"
+    }
+  }
+}
