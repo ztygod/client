@@ -33,6 +33,21 @@ pub(super) struct NativeRead {
 }
 
 impl Session {
+    /// Deregisters completed Read buffers before an idle session is pooled.
+    /// Outstanding leases keep their bytes and budget permits until dropped.
+    pub fn clear_read_pool(&mut self) -> Result<(), SessionError> {
+        self.transaction(|session| {
+            let resources = session.resources_mut()?;
+            while let Some(buffer) = resources.read_pool.last_mut() {
+                let length = buffer.data()?.len();
+                buffer.try_close()?;
+                resources.read_pool.pop();
+                resources.read_pool_bytes -= length;
+            }
+            Ok(())
+        })
+    }
+
     /// Read into a reusable registration and synchronously consume its bytes.
     /// The callback cannot retain the slice. Slow callbacks block owner progress;
     /// use read_lease for asynchronous consumers.

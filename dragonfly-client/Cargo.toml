@@ -118,7 +118,6 @@ mocktail.workspace = true
 maintainer = "Dragonfly <dragonfly-maintainers@googlegroups.com>"
 priority = "optional"
 section = "rust"
-depends = "$auto, libfabric1 (>= 1.17), ibverbs-providers"
 assets = [
   [
     "../target/x86_64-unknown-linux-gnu/release/dfget",
@@ -223,7 +222,6 @@ assets = [
 maintainer = "Dragonfly <dragonfly-maintainers@googlegroups.com>"
 priority = "optional"
 section = "rust"
-depends = "$auto, libfabric1 (>= 1.17), ibverbs-providers"
 assets = [
   [
     "../target/aarch64-unknown-linux-gnu/release/dfget",
@@ -325,7 +323,6 @@ assets = [
 ]
 
 [package.metadata.generate-rpm.variants.x86_64-unknown-linux-gnu]
-requires = { libfabric = ">= 1.17", libibverbs = "*" }
 assets = [
   { source = "../target/x86_64-unknown-linux-gnu/release/dfget", dest = "/usr/bin/dfget", mode = "755" },
   { source = "../target/x86_64-unknown-linux-gnu/release/dfdaemon", dest = "/usr/bin/dfdaemon", mode = "755" },
@@ -353,7 +350,6 @@ assets = [
 auto-req = "no"
 
 [package.metadata.generate-rpm.variants.aarch64-unknown-linux-gnu]
-requires = { libfabric = ">= 1.17", libibverbs = "*" }
 assets = [
   { source = "../target/aarch64-unknown-linux-gnu/release/dfget", dest = "/usr/bin/dfget", mode = "755" },
   { source = "../target/aarch64-unknown-linux-gnu/release/dfdaemon", dest = "/usr/bin/dfdaemon", mode = "755" },

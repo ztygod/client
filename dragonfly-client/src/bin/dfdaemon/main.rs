@@ -265,7 +265,7 @@ async fn main() -> Result<(), anyhow::Error> {
         mode => match RdmaClient::new(&config.storage.rdma).await {
             Ok(client) => Some(client),
             Err(err) if mode == RdmaMode::Prefer => {
-                warn!(%err, "RDMA unavailable, using TCP for peer pieces");
+                warn!(%err, protocol = %config.download.protocol, "RDMA unavailable, using configured peer transport");
                 None
             }
             Err(err) => return Err(err.into()),

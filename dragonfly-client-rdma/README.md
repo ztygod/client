@@ -11,6 +11,7 @@ See the [protocol draft](PROTOCOL.md) for wire and lifetime rules and the
 Default builds need no libfabric installation. Linux without the `rdma` feature
 reports `FeatureDisabled`; non-Linux platforms report `UnsupportedPlatform`, even
 with all features enabled. Native C is compiled only for Linux with `rdma`.
+The standard DEB, RPM, TAR and Docker releases leave the feature disabled.
 
 ```bash
 cargo run -p dragonfly-client-rdma --example check_rdma_capabilities
@@ -28,18 +29,25 @@ Use the libfabric domain name, which may differ from the interface name. A
 probe result identifies a local candidate. Session setup checks compatibility
 again. Set `PKG_CONFIG_PATH` for a custom libfabric installation.
 
-## Enable RDMA in dfdaemon
+## Build an experimental RDMA dfdaemon
 
 For a GNU/Linux RDMA build, install the libfabric and verbs runtime on the host
 (`libfabric1` and `ibverbs-providers` on Debian). The static musl variants provide
-TCP and QUIC. See the [validation record](VALIDATION.md#verified-on-2026-11-30)
-for the scope of RISC-V64 testing and the remaining dfdaemon build blocker.
+TCP and QUIC. See the [validation record](VALIDATION.md#full-client-risc-v64-validation)
+for the scope of RISC-V64 cross-build and emulation testing.
 
 Build on Linux with libfabric >= 1.17 and its verbs provider.
 
 ```sh
-cargo build --locked --release -p dragonfly-client --bin dfdaemon --features rdma
+cargo build --locked --release -p dragonfly-client --bin dfdaemon --features rdma \
+  --target-dir target/rdma
+readelf -d target/rdma/release/dfdaemon | grep -F '[libfabric.so.1]'
 ```
+
+Keep this binary separate from standard release and packaging inputs.
+Do not enable the experimental transport in production until the community
+confirms the safety contract and the target verbs provider's behavior is
+analyzed and validated on physical hardware.
 
 Configure the RDMA interface on each serving peer. Use a concrete address on
 the trusted peer network. The optional domain is the local libfabric domain.
@@ -57,10 +65,14 @@ storage:
 
 - `off` is the default and uses `download.protocol`.
 - `prefer` attempts RDMA when the selected parent advertises a compatible
-  endpoint. Peers without RDMA use their advertised TCP storage address. A
-  transfer or digest failure retries once over TCP on the same parent. Local
-  storage errors propagate through the usual failure path.
+  endpoint, local RDMA is available, and the piece is between one byte and
+  64 MiB inclusive. Otherwise it uses the configured TCP/QUIC path,
+  including its existing host-address fallback. An RDMA transport or
+  integrity failure can retry once at the same parent's advertised TCP
+  storage endpoint. Cancellation, local storage failures, and explicit peer
+  application errors do not trigger that retry.
 - `require` reports RDMA unavailability or a transfer failure for that parent.
+  Out-of-range lengths are rejected before opening an RDMA session.
   The task scheduler still controls parent reselection and source downloads.
 
 Omit `listenAddr` on a download-only peer. Keep the listener on a trusted peer
@@ -69,6 +81,9 @@ network and validate the provider against the
 
 The session and registered-byte limits apply separately to uploads and downloads.
 The registered-byte budget includes control buffers and completed Read leases.
+Storage drops completed Read registrations before pooling a connection. The
+payload remains charged until Storage drops the last lease. Storage does not
+cache deregistered export allocations across connections.
 Set a budget with room for payloads and control buffers before raising concurrency.
 
 The `rdma_download_piece_total` metric has an `outcome` label for success,

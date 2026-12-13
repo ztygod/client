@@ -1048,6 +1048,7 @@ mod tests {
 
     #[test]
     fn rdma_address_accepts_only_a_usable_endpoint_at_the_supported_version() {
+        assert_eq!(rdma_address(&tonic::Response::new(())), None);
         let cases = [
             ("dragonfly-rdma-v2-address", "192.0.2.1:65007", None),
             (RDMA_V1_ADDRESS, "192.0.2.1:65007", Some("192.0.2.1:65007")),
@@ -1058,6 +1059,7 @@ mod tests {
             ),
             (RDMA_V1_ADDRESS, "0.0.0.0:65007", None),
             (RDMA_V1_ADDRESS, "192.0.2.1:0", None),
+            (RDMA_V1_ADDRESS, "not-an-address", None),
         ];
         for (key, value, expected) in cases {
             let mut response = tonic::Response::new(());

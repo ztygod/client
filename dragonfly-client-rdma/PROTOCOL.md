@@ -17,10 +17,12 @@ Scheduler and `dragonfly-api` messages keep their existing fields.
 The downloader probes for a local verbs candidate at startup. It uses the
 RDMA path only for a parent that advertised the v1 header. Session setup
 validates the address-specific libfabric result. Older peers continue to use
-the existing piece-sync response fields. A peer using `prefer` uses the
-selected parent's advertised TCP storage address when RDMA is unavailable or
-when an RDMA transfer or digest check fails. The TCP retry starts from byte
-zero of the piece. Each RDMA attempt can cause one TCP retry. A peer using
+the existing piece-sync response fields. If RDMA cannot be selected locally
+or for the parent, or the piece exceeds 64 MiB, `prefer` uses the configured
+TCP/QUIC path including the existing host-address fallback. After an RDMA
+transport or integrity failure it can retry once from byte zero of the
+piece at the same parent's advertised TCP storage endpoint. Explicit peer
+application errors, local storage errors, and cancellation do not retry. A peer using
 `require` reports the RDMA failure for that attempt without TCP fallback.
 
 ## Message sequence
@@ -63,5 +65,15 @@ queued file write before the caller can retry. Local storage errors are
 returned through the normal piece failure path.
 
 Restrict the listener to a trusted peer network. The release ID correlates
-control messages. Early deregistration requires the peer to honor the release
-contract and validation of key revocation and reuse on the target provider.
+control messages; it does not revoke access. Early deregistration is
+experimental: the trusted peer must complete all in-flight operations against
+the export and stop using its address and key before Release. The uploader must
+retain the allocation until successful deregistration; without valid Release
+it must first close the endpoint successfully. A failed close does not make
+memory reusable.
+
+Before production use, confirm this contract with the community and analyze
+and verify on physical verbs hardware that revoked keys cannot access later
+exports, including when an allocator reuses the same address. Disabling the
+cross-session allocation cache does not prevent address or key reuse. Hardware
+tests supplement, but do not replace, provider and protocol analysis.

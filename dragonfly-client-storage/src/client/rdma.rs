@@ -202,12 +202,17 @@ impl RdmaClient {
                     Ok(value) => value,
                     Err(err) => return Ok(Err(err)),
                 };
-                if (metadata.number, metadata.offset, metadata.length) != (number, offset, length)
-                    || metadata.digest.is_empty()
-                {
-                    return Err(SessionError::Protocol(
-                        "RDMA piece metadata does not match the request",
-                    ));
+                if metadata.number != number {
+                    return Err(SessionError::Protocol("RDMA piece number mismatch"));
+                }
+                if metadata.offset != offset {
+                    return Err(SessionError::Protocol("RDMA piece offset mismatch"));
+                }
+                if metadata.length != length {
+                    return Err(SessionError::Protocol("RDMA piece length mismatch"));
+                }
+                if metadata.digest.is_empty() {
+                    return Err(SessionError::Protocol("RDMA piece digest is missing"));
                 }
 
                 let data = session.read_lease(export.region)?;
@@ -220,10 +225,14 @@ impl RdmaClient {
                         "invalid RDMA release acknowledgement",
                     ));
                 }
+                session.clear_read_pool()?;
                 Ok(Ok((data, metadata.digest)))
             })
             .await
-            .map_err(|err| Error::Rdma(err.to_string()))?;
+            .map_err(|err| match err {
+                SessionError::Cancelled => Error::RdmaCancelled,
+                _ => Error::Rdma(err.to_string()),
+            })?;
 
         // A native error bypasses the idle pool. A Vortex status can reuse the session.
         self.sessions.lock().await.idle.push_back(IdleSession {

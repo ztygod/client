@@ -52,7 +52,7 @@ impl Default for Limits {
             max_cached_export_bytes: 8 * 1024 * 1024,
             max_cached_export_buffers: 8,
             max_cleanup_failures: 1,
-            max_transfer_size: 64 * 1024 * 1024,
+            max_transfer_size: crate::MAX_TRANSFER_SIZE,
             max_message_size: 4096,
             max_read_buffers: 8,
             max_read_buffer_bytes: 64 * 1024 * 1024,
@@ -67,7 +67,7 @@ impl Limits {
             || self.max_registered_regions == 0
             || self.max_cleanup_failures == 0
             || self.max_transfer_size == 0
-            || self.max_transfer_size > 64 * 1024 * 1024
+            || self.max_transfer_size > crate::MAX_TRANSFER_SIZE
             || self.max_message_size == 0
             || self.max_message_size > 64 * 1024
             || self.max_read_buffers == 0

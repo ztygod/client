@@ -150,6 +150,70 @@ mod tests {
     }
     #[cfg(all(target_os = "linux", feature = "rdma"))]
     #[tokio::test]
+    async fn dropping_connect_waiter_releases_native_session_budget() {
+        use crate::session::{connection::Session, listener::Listener};
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let options = SessionOptions {
+            provider: "tcp".into(),
+            timeout: std::time::Duration::from_secs(5),
+            ..SessionOptions::new("127.0.0.1", port)
+        };
+        let server_options = options.clone();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (accept_tx, accept_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let budget = ResourceBudget::new(server_options.limits.clone()).unwrap();
+            let mut listener = Listener::bind_native(&server_options, budget.clone()).unwrap();
+            ready_tx.send(()).unwrap();
+            accept_rx.recv_timeout(server_options.timeout).unwrap();
+            let mut session = listener.accept().unwrap();
+            assert!(session.receive().is_err());
+            session.try_close().unwrap();
+            listener.try_close().unwrap();
+            assert_eq!(budget.usage().sessions, 0);
+        });
+        ready_rx.await.unwrap();
+        let budget = ResourceBudget::new(options.limits.clone()).unwrap();
+        let mut connect = Box::pin(SessionWorker::connect_using(
+            options,
+            1,
+            budget.clone(),
+            Session::connect_native,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                tokio::select! {
+                    _ = &mut connect => panic!("connected before the server accepted"),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                }
+                if budget.usage().sessions == 1 {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        drop(connect);
+        accept_tx.send(()).unwrap();
+        server.join().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while budget.usage().sessions != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(budget.usage().registered_bytes, 0);
+        assert_eq!(budget.usage().cleanup_failures, 0);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rdma"))]
+    #[tokio::test]
     async fn cancelled_waiter_does_not_free_in_flight_resources_or_interleave_requests() {
         use crate::session::{connection::Session, listener::Listener};
         let port = std::net::TcpListener::bind("127.0.0.1:0")

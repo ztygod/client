@@ -153,7 +153,8 @@ impl RdmaServer {
             };
 
             collect_upload_piece_started_metrics();
-            let result = session.transaction(|session| self.serve_piece(session, runtime, &frame));
+            let result =
+                session.transaction(|session| self.serve_piece(session, runtime, stop, &frame));
             match result {
                 Ok(Some(length)) => {
                     collect_upload_piece_finished_metrics();
@@ -173,6 +174,7 @@ impl RdmaServer {
         &self,
         session: &mut Session,
         runtime: &Handle,
+        stop: &CancellationToken,
         frame: &[u8],
     ) -> std::result::Result<Option<u64>, SessionError> {
         let request = match rdma::decode_request(frame) {
@@ -185,9 +187,15 @@ impl RdmaServer {
                 return Ok(None);
             }
         };
-        let result = runtime
-            .block_on(async { tokio::time::timeout(self.timeout, self.open_piece(&request)).await })
-            .map_err(|_| SessionError::Timeout("open piece"))?;
+        let result = runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => Err(SessionError::Cancelled),
+                result = tokio::time::timeout(self.timeout, self.open_piece(&request)) => {
+                    result.map_err(|_| SessionError::Timeout("open piece"))
+                }
+            }
+        })?;
         let (piece, reader) = match result {
             Ok(result) => result,
             Err(err) => {
@@ -226,6 +234,9 @@ impl RdmaServer {
                 "could not read piece".into(),
             )))?;
             return Ok(None);
+        }
+        if stop.is_cancelled() {
+            return Err(SessionError::Cancelled);
         }
 
         let metadata = PieceMetadata {

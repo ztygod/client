@@ -650,8 +650,25 @@ fn zero_copy_reads_reuse_storage_and_leases_survive_native_close() {
     assert_ne!(lease.as_slice().as_ptr(), second.as_slice().as_ptr());
     assert_eq!(lease.as_slice(), &[7; 4096]);
     drop(second);
+    let control_bytes = options.limits.max_message_size;
+    assert_eq!(budget.usage().registered_bytes, control_bytes + 8192);
+    session.clear_read_pool().unwrap();
+    assert!(session.resources().unwrap().read_pool.is_empty());
+    assert_eq!(session.resources().unwrap().read_pool_bytes, 0);
+    assert_eq!(budget.usage().registered_bytes, control_bytes + 4096);
+    assert_eq!(lease.as_slice(), &[7; 4096]);
+
+    let next = session.read_lease(region).unwrap();
+    assert_ne!(lease.as_slice().as_ptr(), next.as_slice().as_ptr());
+    drop(next);
     session.send(b"done").unwrap();
     assert_eq!(session.receive().unwrap(), b"ok");
+    session.resources_mut().unwrap().read_pool[0].fail_close_for_test(true);
+    let before = budget.usage();
+    assert!(session.clear_read_pool().is_err());
+    assert_eq!(budget.usage(), before);
+    assert!(session.send(b"not reusable").is_err());
+    session.resources_mut().unwrap().read_pool[0].fail_close_for_test(false);
     session.try_close().unwrap();
     // The completed lease owns bytes/admission only, not a native Domain/MR.
     assert_eq!(budget.usage().sessions, 0);

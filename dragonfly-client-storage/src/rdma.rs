@@ -16,6 +16,7 @@
 
 use bytes::{Buf, BufMut, BytesMut};
 use dragonfly_client_config::dfdaemon::Rdma;
+pub use dragonfly_client_rdma::MAX_TRANSFER_SIZE;
 use dragonfly_client_rdma::{
     ExportId, ExportedRegion, Limits, RemoteRegion, ResourceBudget, SessionError, SessionOptions,
 };
@@ -57,8 +58,8 @@ pub(crate) fn budget(config: &Rdma) -> Result<ResourceBudget, SessionError> {
     ResourceBudget::new(Limits {
         max_sessions: usize::from(config.max_sessions),
         max_registered_bytes,
-        max_cached_export_bytes: max_registered_bytes.min(32 * 1024 * 1024),
-        max_cached_export_buffers: 32,
+        max_cached_export_bytes: 0,
+        max_cached_export_buffers: 0,
         max_read_buffers: 2,
         ..Limits::default()
     })
