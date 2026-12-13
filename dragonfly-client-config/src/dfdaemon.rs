@@ -26,7 +26,7 @@ use dragonfly_client_util::{
     tls::{generate_ca_cert_from_pem, generate_cert_from_pem},
 };
 use local_ip_address::{local_ip, local_ipv6};
-use rcgen::Certificate;
+use rcgen::CertifiedKey;
 use regex::Regex;
 use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
@@ -1369,7 +1369,7 @@ impl Default for ProxyServer {
 /// Implement ProxyServer.
 impl ProxyServer {
     /// Load the cert.
-    pub fn load_cert(&self) -> Result<Option<Certificate>> {
+    pub fn load_cert(&self) -> Result<Option<CertifiedKey>> {
         if let (Some(server_ca_cert_path), Some(server_ca_key_path)) =
             (self.ca_cert.clone(), self.ca_key.clone())
         {

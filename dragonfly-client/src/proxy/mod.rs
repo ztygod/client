@@ -47,7 +47,7 @@ use hyper_util::{
     rt::{tokio::TokioIo, TokioExecutor},
 };
 use leaky_bucket::RateLimiter;
-use rcgen::Certificate;
+use rcgen::CertifiedKey;
 use rustls::{RootCertStore, ServerConfig};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -88,7 +88,7 @@ pub struct Proxy {
     https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
 
     /// CA certificate of the proxy server to sign the self-signed certificate.
-    server_ca_cert: Arc<Option<Certificate>>,
+    server_ca_cert: Arc<Option<CertifiedKey>>,
 
     /// Request rate limiter of the proxy server.
     request_rate_limiter: Arc<RateLimiter>,
@@ -213,7 +213,7 @@ impl Proxy {
             http_client: Client<HttpConnector, hyper::body::Incoming>,
             https_client:
                 Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
-            server_ca_cert: Arc<Option<Certificate>>,
+            server_ca_cert: Arc<Option<CertifiedKey>>,
             request_rate_limiter: Arc<RateLimiter>,
             dynconfig: Arc<Dynconfig>,
         }
@@ -291,7 +291,7 @@ pub async fn handler(
     request: Request<hyper::body::Incoming>,
     http_client: Client<HttpConnector, hyper::body::Incoming>,
     https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
-    server_ca_cert: Arc<Option<Certificate>>,
+    server_ca_cert: Arc<Option<CertifiedKey>>,
     request_rate_limiter: Arc<RateLimiter>,
     dynconfig: Arc<Dynconfig>,
     remote_ip: std::net::IpAddr,
@@ -415,7 +415,7 @@ pub async fn registry_mirror_https_handler(
     remote_ip: std::net::IpAddr,
     http_client: Client<HttpConnector, hyper::body::Incoming>,
     https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
-    server_ca_cert: Arc<Option<Certificate>>,
+    server_ca_cert: Arc<Option<CertifiedKey>>,
     request_rate_limiter: Arc<RateLimiter>,
     dynconfig: Arc<Dynconfig>,
 ) -> ClientResult<Response> {
@@ -545,7 +545,7 @@ pub async fn https_handler(
     remote_ip: std::net::IpAddr,
     http_client: Client<HttpConnector, hyper::body::Incoming>,
     https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
-    server_ca_cert: Arc<Option<Certificate>>,
+    server_ca_cert: Arc<Option<CertifiedKey>>,
     request_rate_limiter: Arc<RateLimiter>,
     dynconfig: Arc<Dynconfig>,
 ) -> ClientResult<Response> {
@@ -604,7 +604,7 @@ async fn upgraded_tunnel(
     remote_ip: std::net::IpAddr,
     http_client: Client<HttpConnector, hyper::body::Incoming>,
     https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
-    server_ca_cert: Arc<Option<Certificate>>,
+    server_ca_cert: Arc<Option<CertifiedKey>>,
     request_rate_limiter: Arc<RateLimiter>,
     dynconfig: Arc<Dynconfig>,
 ) -> ClientResult<()> {

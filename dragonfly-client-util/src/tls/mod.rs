@@ -17,7 +17,7 @@
 use dragonfly_client_core::error::{ErrorType, OrErr};
 use dragonfly_client_core::{Error as ClientError, Result as ClientResult};
 use lru::LruCache;
-use rcgen::{Certificate, CertificateParams, KeyPair};
+use rcgen::{CertificateParams, CertifiedKey, KeyPair};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -127,7 +127,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
 pub fn generate_ca_cert_from_pem(
     ca_cert_path: &PathBuf,
     ca_key_path: &PathBuf,
-) -> ClientResult<Certificate> {
+) -> ClientResult<CertifiedKey> {
     // Load CA certificate and key with PEM format.
     let ca_cert_pem = fs::read(ca_cert_path)?;
     let ca_cert_pem = std::str::from_utf8(&ca_cert_pem)?;
@@ -136,11 +136,13 @@ pub fn generate_ca_cert_from_pem(
 
     // Parse CA certificate and key.
     let key_pair = KeyPair::from_pem(ca_key_pem).or_err(ErrorType::CertificateError)?;
-    let ca_params = CertificateParams::from_ca_cert_pem(ca_cert_pem, key_pair)
+    let ca_params =
+        CertificateParams::from_ca_cert_pem(ca_cert_pem).or_err(ErrorType::CertificateError)?;
+    let cert = ca_params
+        .self_signed(&key_pair)
         .or_err(ErrorType::CertificateError)?;
-    let ca_cert = Certificate::from_params(ca_params).or_err(ErrorType::CertificateError)?;
 
-    Ok(ca_cert)
+    Ok(CertifiedKey { cert, key_pair })
 }
 
 /// Generate certificates from PEM format files.
@@ -156,7 +158,7 @@ pub fn generate_cert_from_pem(cert_path: &PathBuf) -> ClientResult<Vec<Certifica
 /// by given subject alternative names with CA certificate.
 #[instrument(skip_all)]
 pub fn generate_self_signed_certs_by_ca_cert(
-    ca_cert: &Certificate,
+    ca_cert: &CertifiedKey,
     host: &str,
     subject_alt_names: Vec<String>,
 ) -> ClientResult<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
@@ -167,21 +169,13 @@ pub fn generate_self_signed_certs_by_ca_cert(
     drop(cache);
 
     // Sign certificate with CA certificate by given subject alternative names.
-    let params = CertificateParams::new(subject_alt_names);
-    let cert = Certificate::from_params(params).or_err(ErrorType::CertificateError)?;
-    let cert_pem = cert
-        .serialize_pem_with_signer(ca_cert)
+    let params = CertificateParams::new(subject_alt_names).or_err(ErrorType::CertificateError)?;
+    let key_pair = KeyPair::generate().or_err(ErrorType::CertificateError)?;
+    let cert = params
+        .signed_by(&key_pair, &ca_cert.cert, &ca_cert.key_pair)
         .or_err(ErrorType::CertificateError)?;
-    let key_pem = cert.serialize_private_key_pem();
-
-    // Parse certificate.
-    let mut cert_pem_reader = io::BufReader::new(cert_pem.as_bytes());
-    let certs = rustls_pemfile::certs(&mut cert_pem_reader).collect::<Result<Vec<_>, _>>()?;
-
-    // Parse private key.
-    let mut key_pem_reader = io::BufReader::new(key_pem.as_bytes());
-    let key = rustls_pemfile::private_key(&mut key_pem_reader)?
-        .ok_or_else(|| ClientError::Unknown("failed to load private key".to_string()))?;
+    let certs = vec![cert.der().clone()];
+    let key = PrivateKeyDer::Pkcs8(key_pair.serialize_der().into());
 
     let mut cache = SELF_SIGNED_CERTS.lock().unwrap();
     cache.push(host.to_string(), (certs.clone(), key.clone_key()));
@@ -200,13 +194,10 @@ pub fn generate_simple_self_signed_certs(
     };
     drop(cache);
 
-    let cert = rcgen::generate_simple_self_signed(subject_alt_names)
+    let CertifiedKey { cert, key_pair } = rcgen::generate_simple_self_signed(subject_alt_names)
         .or_err(ErrorType::CertificateError)?;
-    let key = rustls_pki_types::PrivateKeyDer::Pkcs8(cert.serialize_private_key_der().into());
-    let certs = vec![cert
-        .serialize_der()
-        .or_err(ErrorType::CertificateError)?
-        .into()];
+    let key = PrivateKeyDer::Pkcs8(key_pair.serialize_der().into());
+    let certs = vec![cert.der().clone()];
 
     let mut cache = SIMPLE_SELF_SIGNED_CERTS.lock().unwrap();
     cache.push(host.to_string(), (certs.clone(), key.clone_key()));
@@ -334,7 +325,7 @@ Z+yQ5jhu/fmSBNhqO/8Lp+Y=
 
     #[test]
     fn generate_ca_cert_from_pem_requires_matching_pem_files() {
-        let test_cases: Vec<(&str, &str, fn(ClientResult<Certificate>))> = vec![
+        let test_cases: Vec<(&str, &str, fn(ClientResult<CertifiedKey>))> = vec![
             (SERVER_CERT, SERVER_KEY, |result| assert!(result.is_ok())),
             (SERVER_CERT, "not a key", |result| {
                 assert!(matches!(result, Err(ClientError::ExternalError(_))));
@@ -413,6 +404,47 @@ Z+yQ5jhu/fmSBNhqO/8Lp+Y=
         )
         .unwrap();
         assert_ne!(other_certs, certs);
+    }
+
+    #[test]
+    fn generated_leaf_validates_against_the_loaded_ca() {
+        let ca_key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let root = params.self_signed(&ca_key).unwrap();
+        let ca_cert_file = pem_file(&root.pem());
+        let ca_key_file = pem_file(&ca_key.serialize_pem());
+        let issuer = generate_ca_cert_from_pem(
+            &ca_cert_file.path().to_path_buf(),
+            &ca_key_file.path().to_path_buf(),
+        )
+        .unwrap();
+        let host = "generated-leaf.example.com";
+        let (certs, _) =
+            generate_self_signed_certs_by_ca_cert(&issuer, host, vec![host.into()]).unwrap();
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(root.der().clone()).unwrap();
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .build()
+        .unwrap();
+        for (hostname, expected) in [(host, true), ("wrong.example.com", false)] {
+            assert_eq!(
+                verifier
+                    .verify_server_cert(
+                        &certs[0],
+                        &[],
+                        &ServerName::try_from(hostname).unwrap(),
+                        &[],
+                        UnixTime::now(),
+                    )
+                    .is_ok(),
+                expected
+            );
+        }
     }
 
     #[test]
