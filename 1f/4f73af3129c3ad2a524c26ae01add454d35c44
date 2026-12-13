@@ -1,0 +1,41 @@
+dragonfly-client-storage/src/piece_notifier.rs
+  s_fb7c05127acbd4::t_7a423241ef0058 33-59,82,84,95-104,108,110-123
+dragonfly-client-storage/src/content_linux.rs
+  s_fb7c05127acbd4::t_359c8ed1ca3929 311-331,334,340,346,589-590,594,868-869,873
+dragonfly-client-storage/src/lib.rs
+  s_fb7c05127acbd4::t_359c8ed1ca3929 854-860,927-933,1111-1117,1203-1209,1363-1369,1512,1540-1545,1588,1616-1621,1667,1695-1700
+.github/workflows/release.yml
+  s_fb7c05127acbd4::t_e699ba6055ba81 19,24,27-30,48,58,64,70,76,83,89,93-97,100-133,136-142,145,154
+dragonfly-client/Cargo.toml
+  s_fb7c05127acbd4::t_c5479ffcd3856c 121,226,328,356
+dragonfly-client-rdma/README.md
+  s_fb7c05127acbd4::t_c5479ffcd3856c 53-60
+ci/Dockerfile
+  s_fb7c05127acbd4::t_9687aa79f94af2 86-87
+  s_fb7c05127acbd4::t_8091fbc59a7ea3 1,6-7,11,51-52,54,56-65,68-69,72,75-76
+  s_fb7c05127acbd4::t_e699ba6055ba81 13
+.github/workflows/docker.yml
+  s_fb7c05127acbd4::t_8091fbc59a7ea3 76
+dragonfly-client-storage/src/io.rs
+  s_fb7c05127acbd4::t_56fb8f4b20ceb8 17,395-407,413,482,484-485
+  s_fb7c05127acbd4::t_c17b71bbb50ff6 1062-1095,1097-1115
+  s_fb7c05127acbd4::t_8091fbc59a7ea3 1096
+dragonfly-client-storage/src/content_macos.rs
+  s_fb7c05127acbd4::t_359c8ed1ca3929 339-359,362,368,374,617-618,622,896-897,901
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "1f4f73af3129c3ad2a524c26ae01add454d35c44",
+  "prompts": {},
+  "sessions": {
+    "s_fb7c05127acbd4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26d1d-04d9-72d3-bffb-d0b808f9f4f2",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "ztygod <2739022972@qq.com>"
+    }
+  }
+}
