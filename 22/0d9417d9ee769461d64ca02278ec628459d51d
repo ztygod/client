@@ -1,0 +1,30 @@
+Cargo.toml
+  s_6b2050e74ff9ec::t_41bdac2d695e8a 96
+dragonfly-client/src/proxy/mod.rs
+  s_6b2050e74ff9ec::t_41bdac2d695e8a 50,91,216,294,418,548,607
+dragonfly-client-util/src/tls/mod.rs
+  s_6b2050e74ff9ec::t_827b24686bb115 139-142
+  s_6b2050e74ff9ec::t_78172bc1951aed 410-449
+  s_6b2050e74ff9ec::t_41bdac2d695e8a 20,130,145,161,172-175,177-178,197,199-200,328
+  s_6b2050e74ff9ec::t_df17063c5a889e 409
+dragonfly-client-config/src/dfdaemon.rs
+  s_6b2050e74ff9ec::t_41bdac2d695e8a 29,1372
+Cargo.lock
+  s_6b2050e74ff9ec::t_7e2cd95096f19c 141,143,157,159,163-164,169,171,175,1178,1180,2174,2876,3514,3516,4459,4607,4609,4612-4613,5085,7137,7139,7147,7183,7305
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "220d9417d9ee769461d64ca02278ec628459d51d",
+  "prompts": {},
+  "sessions": {
+    "s_6b2050e74ff9ec": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26e18-1352-78b1-9092-680ff0e8867a",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "ztygod <2739022972@qq.com>"
+    }
+  }
+}
