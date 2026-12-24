@@ -100,6 +100,15 @@ For the measured 4 MiB Soft-RoCE workload, `maxInFlightPieces: 2` and
 [performance analysis](../docs/rdma-performance-2026-12-24.md) for throughput,
 tail latency and failure rates at higher offered concurrency.
 
+`maxReadBytes` limits one native RDMA Read without changing the logical piece.
+It defaults to zero (one Read per piece). With a nonzero limit, the client
+issues sequential Reads against the same remote export and local registration,
+releases the export after the last completion, and gives Storage one complete
+lease to verify. All Reads share the original transaction deadline. On the
+measured cross-VM 16 MiB Soft-RoCE workload, `maxReadBytes: 4MiB` improved
+stability. The [phase 2 results](../docs/rdma-performance-phase2-2026-12-24.md)
+include same-host behavior and the 8 MiB alternative.
+
 Set the tracing filter `dragonfly_rdma_perf=debug` to record per-piece
 stages. For the Storage benchmark, set `D7Y_RDMA_PERF=1` and collect stderr
 with the CSV output. The example accepts `--protocol rdma` for an RDMA-only

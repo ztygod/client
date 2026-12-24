@@ -119,6 +119,7 @@ pub struct RdmaClient {
     config: Rdma,
     budget: ResourceBudget,
     admission: Option<Admission>,
+    max_read_bytes: NonZeroUsize,
     slots: Arc<Semaphore>,
     sessions: Arc<Mutex<Sessions>>,
 }
@@ -131,6 +132,14 @@ impl RdmaClient {
         }
 
         let admission = Admission::new(config)?;
+        let max_read_bytes = config.max_read_bytes.as_u64();
+        if max_read_bytes > rdma::MAX_TRANSFER_SIZE as u64 {
+            return Err(Error::Rdma(
+                "maxReadBytes exceeds maximum piece size".into(),
+            ));
+        }
+        let max_read_bytes =
+            NonZeroUsize::new(max_read_bytes as usize).unwrap_or(NonZeroUsize::MAX);
         let options = ProbeOptions {
             domain: config.domain.clone(),
             ..ProbeOptions::default()
@@ -163,6 +172,7 @@ impl RdmaClient {
             config: config.clone(),
             budget,
             admission,
+            max_read_bytes,
             slots,
             sessions,
         })
@@ -294,6 +304,7 @@ impl RdmaClient {
         // If the async caller is cancelled, the native owner still holds admission
         // until the transfer returns. The caller keeps its share through pool return.
         let worker_permits = admission_permits.clone();
+        let max_read_bytes = self.max_read_bytes;
         let transfer = move |session: &mut dragonfly_client_rdma::Session| {
             let _permits = worker_permits;
             let (metadata, export) = match rdma::decode_response(
@@ -316,7 +327,8 @@ impl RdmaClient {
                 return Err(SessionError::Protocol("RDMA piece digest is missing"));
             }
 
-            let data = Stage::new("read_total").finish(session.read_lease(export.region))?;
+            let data = Stage::new("read_total")
+                .finish(session.read_lease_segmented(export.region, max_read_bytes))?;
             // Release promises that the matching Read completed and that
             // no further operation will use this export.
             let release = rdma::encode_release(export.id);

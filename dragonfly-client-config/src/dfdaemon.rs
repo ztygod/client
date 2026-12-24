@@ -1063,6 +1063,10 @@ pub struct Rdma {
     /// Optional limit on payload bytes in active RDMA transfers. Zero disables it.
     #[serde(with = "bytesize_serde")]
     pub max_in_flight_bytes: ByteSize,
+
+    /// Maximum payload per native Read. Zero uses a single Read per logical piece.
+    #[serde(with = "bytesize_serde")]
+    pub max_read_bytes: ByteSize,
 }
 
 impl Default for Rdma {
@@ -1076,6 +1080,7 @@ impl Default for Rdma {
             max_registered_bytes: ByteSize::mib(256),
             max_in_flight_pieces: 0,
             max_in_flight_bytes: ByteSize::b(0),
+            max_read_bytes: ByteSize::b(0),
         }
     }
 }
@@ -2522,9 +2527,10 @@ mod tests {
         assert_eq!(config.max_registered_bytes, ByteSize::mib(256));
         assert_eq!(config.max_in_flight_pieces, 0);
         assert_eq!(config.max_in_flight_bytes, ByteSize::b(0));
+        assert_eq!(config.max_read_bytes, ByteSize::b(0));
 
         let config: Rdma = serde_json::from_str(
-            r#"{"mode":"require","maxSessions":24,"maxRegisteredBytes":"768MiB","maxInFlightPieces":2,"maxInFlightBytes":"8MiB"}"#,
+            r#"{"mode":"require","maxSessions":24,"maxRegisteredBytes":"768MiB","maxInFlightPieces":2,"maxInFlightBytes":"8MiB","maxReadBytes":"4MiB"}"#,
         )
         .unwrap();
         assert_eq!(config.mode, RdmaMode::Require);
@@ -2532,6 +2538,7 @@ mod tests {
         assert_eq!(config.max_registered_bytes, ByteSize::mib(768));
         assert_eq!(config.max_in_flight_pieces, 2);
         assert_eq!(config.max_in_flight_bytes, ByteSize::mib(8));
+        assert_eq!(config.max_read_bytes, ByteSize::mib(4));
     }
 
     #[test]

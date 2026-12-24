@@ -136,6 +136,13 @@ impl Session {
     pub fn read_lease(&mut self, _: RemoteRegion) -> Result<CompletedRead, SessionError> {
         Err(unavailable())
     }
+    pub fn read_lease_segmented(
+        &mut self,
+        _: RemoteRegion,
+        _: std::num::NonZeroUsize,
+    ) -> Result<CompletedRead, SessionError> {
+        Err(unavailable())
+    }
     pub fn clear_read_pool(&mut self) -> Result<(), SessionError> {
         Err(unavailable())
     }

@@ -648,7 +648,8 @@ fn zero_copy_reads_reuse_storage_and_leases_survive_native_close() {
         let mut listener = Listener::bind_native(&server_options, budget).unwrap();
         ready_tx.send(()).unwrap();
         let mut session = listener.accept().unwrap();
-        let region = session.export(vec![7; 4096]).unwrap();
+        let bytes = (0..4096).map(|i| (i % 251) as u8).collect();
+        let region = session.export(bytes).unwrap();
         session.send(&region_bytes(region)).unwrap();
         assert_eq!(session.receive().unwrap(), b"done");
         session.send(b"ok").unwrap();
@@ -659,9 +660,10 @@ fn zero_copy_reads_reuse_storage_and_leases_survive_native_close() {
     let budget = ResourceBudget::new(options.limits.clone()).unwrap();
     let mut session = connect(&options, budget.clone());
     let region = decode_region(&session.receive().unwrap());
+    let expected: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
     let first_pointer = session
         .read_with(region, |data| {
-            assert_eq!(data, &[7; 4096]);
+            assert_eq!(data, expected.as_slice());
             Ok(data.as_ptr() as usize)
         })
         .unwrap();
@@ -673,12 +675,16 @@ fn zero_copy_reads_reuse_storage_and_leases_survive_native_close() {
             first_pointer
         );
     }
-    let lease = session.read_lease(region).unwrap();
+    let before_segments = budget.usage();
+    let lease = session
+        .read_lease_segmented(region, std::num::NonZeroUsize::new(1536).unwrap())
+        .unwrap();
     assert_eq!(lease.as_slice().as_ptr() as usize, first_pointer);
+    assert_eq!(budget.usage(), before_segments);
     let cloned = lease.clone();
     let second = session.read_lease(region).unwrap();
     assert_ne!(lease.as_slice().as_ptr(), second.as_slice().as_ptr());
-    assert_eq!(lease.as_slice(), &[7; 4096]);
+    assert_eq!(lease.as_slice(), expected.as_slice());
     drop(second);
     let control_bytes = options.limits.max_message_size;
     assert_eq!(budget.usage().registered_bytes, control_bytes + 8192);
@@ -686,7 +692,7 @@ fn zero_copy_reads_reuse_storage_and_leases_survive_native_close() {
     assert!(session.resources().unwrap().read_pool.is_empty());
     assert_eq!(session.resources().unwrap().read_pool_bytes, 0);
     assert_eq!(budget.usage().registered_bytes, control_bytes + 4096);
-    assert_eq!(lease.as_slice(), &[7; 4096]);
+    assert_eq!(lease.as_slice(), expected.as_slice());
 
     let next = session.read_lease(region).unwrap();
     assert_ne!(lease.as_slice().as_ptr(), next.as_slice().as_ptr());
@@ -704,7 +710,7 @@ fn zero_copy_reads_reuse_storage_and_leases_survive_native_close() {
     assert_eq!(budget.usage().sessions, 0);
     assert_eq!(budget.usage().registered_bytes, 4096);
     drop(lease);
-    std::thread::spawn(move || assert_eq!(cloned.as_slice(), &[7; 4096]))
+    std::thread::spawn(move || assert_eq!(cloned.as_slice(), expected.as_slice()))
         .join()
         .unwrap();
     assert_eq!(budget.usage().registered_bytes, 0);

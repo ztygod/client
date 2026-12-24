@@ -22,6 +22,7 @@ use crate::resource::completion::operation::{Completion, CQ_BATCH_SIZE};
 use crate::session::read::ReadWindow;
 use crate::timing::Stage;
 use crate::{CompletedRead, ReadOptions};
+use std::num::NonZeroUsize;
 
 const MAX_READ_BATCH: usize = 65_536;
 
@@ -31,6 +32,7 @@ pub(super) struct NativeRead {
     region: RemoteRegion,
     index: usize,
     posted: bool,
+    completed_bytes: usize,
 }
 
 impl Session {
@@ -66,6 +68,17 @@ impl Session {
     /// Completed, immutable payload with no copy and no native handles. Holding
     /// this lease reserves its pool slot/bytes until the last clone is dropped.
     pub fn read_lease(&mut self, region: RemoteRegion) -> Result<CompletedRead, SessionError> {
+        self.read_lease_segmented(region, NonZeroUsize::MAX)
+    }
+
+    /// Read a logical region with sequential operations over one local MR.
+    /// Every segment shares the transaction deadline and the lease is published
+    /// only after the final matching completion.
+    pub fn read_lease_segmented(
+        &mut self,
+        region: RemoteRegion,
+        max_read_bytes: NonZeroUsize,
+    ) -> Result<CompletedRead, SessionError> {
         let mut result = None;
         let options = ReadOptions {
             max_in_flight: 1,
@@ -74,9 +87,16 @@ impl Session {
                 .try_into()
                 .map_err(|_| SessionError::Protocol("region length overflows usize"))?,
         };
-        self.read_many_with(std::slice::from_ref(&region), options, |_, data| {
-            result = Some(data);
-            Ok(())
+        self.transaction(|session| {
+            session.drive_reads(
+                std::slice::from_ref(&region),
+                options,
+                max_read_bytes.get(),
+                |_, data| {
+                    result = Some(data);
+                    Ok(())
+                },
+            )
         })?;
         result.ok_or(SessionError::Protocol("read completed without data"))
     }
@@ -103,7 +123,7 @@ impl Session {
         consume: impl FnMut(usize, CompletedRead) -> Result<(), SessionError>,
     ) -> Result<(), SessionError> {
         let drained_cancel =
-            self.transaction(|session| session.drive_reads(regions, options, consume))?;
+            self.transaction(|session| session.drive_reads(regions, options, usize::MAX, consume))?;
         if drained_cancel {
             Err(SessionError::Cancelled)
         } else {
@@ -128,6 +148,7 @@ impl Session {
         &mut self,
         regions: &[RemoteRegion],
         options: ReadOptions,
+        max_read_bytes: usize,
         mut consume: impl FnMut(usize, CompletedRead) -> Result<(), SessionError>,
     ) -> Result<bool, SessionError> {
         options.validate(self.resources()?.budget.limits())?;
@@ -240,6 +261,7 @@ impl Session {
                             region: regions[next],
                             index: next,
                             posted: false,
+                            completed_bytes: 0,
                         },
                     )?;
                 }
@@ -254,17 +276,20 @@ impl Session {
                     .find(|e| !e.value.posted)
                     .ok_or(SessionError::Protocol("missing unposted Read"))?;
                 let read = &mut entry.value;
+                let offset = read.completed_bytes;
+                let length = (entry.length - offset).min(max_read_bytes);
                 // SAFETY: the window already owns this exclusively writable
-                // allocation, MR and stable context; no lease exists before its
-                // matching completion. Failed posts retain ownership in Resources.
+                // allocation, MR and stable context. The offset and length select a
+                // subrange of both validated regions. No lease exists until all
+                // segments complete. Failed posts retain ownership in Resources.
                 let submit = (regions.len() == 1).then(|| Stage::new("read_submit"));
                 let code = unsafe {
                     d7y_rdma_post_read(
                         ep,
-                        read.buffer.pointer()?,
-                        entry.length,
+                        read.buffer.pointer()?.cast::<u8>().add(offset).cast(),
+                        length,
                         read.buffer.descriptor()?,
-                        read.region.address,
+                        read.region.address + offset as u64,
                         read.region.key,
                         read.context.pointer(),
                     )
@@ -277,7 +302,9 @@ impl Session {
                         single_read_cq = Some(Stage::new("read_cq"));
                     }
                     read.posted = true;
-                    next += 1;
+                    if offset == 0 {
+                        next += 1;
+                    }
                     advanced = true;
                 } else if unsafe { d7y_rdma_is_again(code) } != 0 {
                     break;
@@ -302,9 +329,9 @@ impl Session {
                         .window()?
                         .entries
                         .iter()
-                        .any(|e| e.context == event.context as usize && e.value.posted);
+                        .position(|e| e.context == event.context as usize && e.value.posted);
                     if is_rx
-                        || !matched
+                        || matched.is_none()
                         || unsafe { d7y_rdma_completion_matches(event.flags, Kind::Read as i32) }
                             == 0
                     {
@@ -312,11 +339,20 @@ impl Session {
                             operation: "read",
                             queue: if is_rx { "receive" } else { "transmit" },
                             flags: event.flags,
-                            context_matches: matched,
+                            context_matches: matched.is_some(),
                         });
                     }
                     if let Some(wait) = single_read_cq.take() {
                         let _ = wait.finish(Ok::<_, SessionError>(()));
+                    }
+                    let entry = &mut self.window_mut()?.entries[matched.expect("matched CQ entry")];
+                    let remaining = entry.length - entry.value.completed_bytes;
+                    if remaining > max_read_bytes {
+                        // The completion retires this segment only. Keep the same
+                        // context and MR owned by the window for the next segment.
+                        entry.value.completed_bytes += max_read_bytes;
+                        entry.value.posted = false;
+                        continue;
                     }
                     let entry = self.window_mut()?.take(event.context as usize)?;
                     // The matching successful CQ entry ends the provider's write

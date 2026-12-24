@@ -109,6 +109,8 @@ struct Endpoints {
     max_in_flight_pieces: u16,
     #[arg(long, default_value = "0B")]
     max_in_flight_bytes: ByteSize,
+    #[arg(long, default_value = "0B")]
+    max_read_bytes: ByteSize,
 }
 
 impl Endpoints {
@@ -118,6 +120,7 @@ impl Endpoints {
             max_registered_bytes: self.max_registered_bytes,
             max_in_flight_pieces: self.max_in_flight_pieces,
             max_in_flight_bytes: self.max_in_flight_bytes,
+            max_read_bytes: self.max_read_bytes,
             timeout: Duration::from_secs(self.rdma_timeout_secs),
             ..Rdma::default()
         }
