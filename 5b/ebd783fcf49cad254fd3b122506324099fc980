@@ -1,0 +1,38 @@
+dragonfly-client-rdma/README.md
+  s_b22cf0c16a213c::t_051ae885f97ad3 103-111
+docs/rdma-performance-phase2-2026-12-24.md
+  s_b22cf0c16a213c::t_baf9fd6520ee18 47,76-88
+  s_b22cf0c16a213c::t_895216c32037b3 1-37
+  s_b22cf0c16a213c::t_9d65b865c4c571 89-94
+  s_b22cf0c16a213c::t_71f0bbc00c6b6d 95-106
+  s_b22cf0c16a213c::t_fd6e1b6226701f 38-46,48-75
+dragonfly-client-rdma/src/session/tests.rs
+  s_b22cf0c16a213c::t_051ae885f97ad3 678-681,683
+  s_b22cf0c16a213c::t_533b1154401234 651-652,663,666,687,695,713
+dragonfly-client-config/src/dfdaemon.rs
+  s_b22cf0c16a213c::t_9f0fa18db402ff 1066-1069,1083,2530,2533,2541
+dragonfly-client-rdma/src/session/reads.rs
+  s_b22cf0c16a213c::t_bc0dbfd2b53229 25,35,71-81,90-99,126,151,264,279-280,282-284,289-290,292,305-307,332,334,342,348-356
+dragonfly-client-rdma/src/session/unsupported.rs
+  s_b22cf0c16a213c::t_95d8c4465ecfca 139-145
+dragonfly-client-storage/examples/benchmark_peer_pieces.rs
+  s_b22cf0c16a213c::t_8c27f221decd14 112-113,123
+dragonfly-client-storage/src/client/rdma.rs
+  s_b22cf0c16a213c::t_104bcfe5afd26a 122,135-142,175,307,330-331
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5bebd783fcf49cad254fd3b122506324099fc980",
+  "prompts": {},
+  "sessions": {
+    "s_b22cf0c16a213c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a72f-154f-7c31-b7f6-5d5a93a19f25",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "ztygod <2739022972@qq.com>"
+    }
+  }
+}
