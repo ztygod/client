@@ -48,11 +48,15 @@ impl State {
     }
 }
 
+const CONTROL_RX: usize = 0;
+const CONTROL_TX: usize = 1;
+type ControlBuffer = (RegisteredBuffer, usize);
+
 // An endpoint retains its queues. Keep the entire bundle on close failure so
 // neither in-flight memory nor its registration can be released prematurely.
 struct Resources {
     ep: Endpoint,
-    pending: Option<PendingOperation>,
+    pending: [Option<PendingOperation>; 2],
     exports: Exports<RegisteredBuffer>,
     send_buffer: Option<RegisteredBuffer>,
     receive_buffer: Option<RegisteredBuffer>,
@@ -144,7 +148,7 @@ impl Session {
         let session = Self {
             inner: Some(Box::new(Resources {
                 ep,
-                pending: None,
+                pending: [None, None],
                 exports: Exports::new()?,
                 send_buffer: None,
                 receive_buffer: None,
@@ -273,24 +277,28 @@ impl Session {
     /// Send one bounded control message, reusing the registration after completion.
     pub fn send(&mut self, message: &[u8]) -> Result<(), SessionError> {
         self.transaction(|session| {
-            let limit = session.resources()?.budget.limits().max_message_size;
-            if message.is_empty() || message.len() > limit {
-                return Err(SessionError::MessageTooLarge {
-                    actual: message.len(),
-                    limit,
-                });
-            }
-            let mut buffer = match session.resources_mut()?.send_buffer.take() {
-                Some(buffer) => buffer,
-                None => session.register(zeroed(limit)?, false)?,
-            };
-            buffer.data_mut()?[..message.len()].copy_from_slice(message);
-            let (buffer, _) =
-                session.transfer(buffer, message.len(), false, Progress::default())?;
+            let send = session.send_control_buffer(message)?;
+            let [_, sent] = session.transfer(None, Some(send), Progress::default())?;
+            let (buffer, _) = sent.ok_or(SessionError::Protocol("missing send completion"))?;
             session.resources_mut()?.send_buffer = Some(buffer);
             Ok(())
         })
     }
+
+    /// Posts the reply receive before sending a control message. Both operations
+    /// use the same transaction deadline and retain their buffers on failure.
+    pub fn exchange(&mut self, message: &[u8]) -> Result<Vec<u8>, SessionError> {
+        self.transaction(|session| {
+            let send = session.send_control_buffer(message)?;
+            let receive = session.receive_control_buffer()?;
+            let [received, sent] =
+                session.transfer(Some(receive), Some(send), Progress::default())?;
+            let (buffer, _) = sent.ok_or(SessionError::Protocol("missing send completion"))?;
+            session.resources_mut()?.send_buffer = Some(buffer);
+            session.finish_receive(received)
+        })
+    }
+
     /// Receive one control message. Returned bytes do not borrow registered memory.
     pub fn receive(&mut self) -> Result<Vec<u8>, SessionError> {
         self.transaction(|session| session.receive_with_progress(Progress::default()))
@@ -311,13 +319,40 @@ impl Session {
         })
     }
 
-    fn receive_with_progress(&mut self, progress: Progress<'_>) -> Result<Vec<u8>, SessionError> {
+    fn send_control_buffer(&mut self, message: &[u8]) -> Result<ControlBuffer, SessionError> {
+        let limit = self.resources()?.budget.limits().max_message_size;
+        if message.is_empty() || message.len() > limit {
+            return Err(SessionError::MessageTooLarge {
+                actual: message.len(),
+                limit,
+            });
+        }
+        let mut buffer = match self.resources_mut()?.send_buffer.take() {
+            Some(buffer) => buffer,
+            None => self.register(zeroed(limit)?, false)?,
+        };
+        buffer.data_mut()?[..message.len()].copy_from_slice(message);
+        Ok((buffer, message.len()))
+    }
+
+    fn receive_control_buffer(&mut self) -> Result<ControlBuffer, SessionError> {
         let limit = self.resources()?.budget.limits().max_message_size;
         let buffer = match self.resources_mut()?.receive_buffer.take() {
             Some(buffer) => buffer,
             None => self.register(zeroed(limit)?, false)?,
         };
-        let (buffer, length) = self.transfer(buffer, limit, true, progress)?;
+        Ok((buffer, limit))
+    }
+
+    fn receive_with_progress(&mut self, progress: Progress<'_>) -> Result<Vec<u8>, SessionError> {
+        let receive = self.receive_control_buffer()?;
+        let [received, _] = self.transfer(Some(receive), None, progress)?;
+        self.finish_receive(received)
+    }
+
+    fn finish_receive(&mut self, received: Option<ControlBuffer>) -> Result<Vec<u8>, SessionError> {
+        let (buffer, length) =
+            received.ok_or(SessionError::Protocol("missing receive completion"))?;
         let mut bytes = zeroed(length)?;
         bytes.copy_from_slice(&buffer.data()?[..length]);
         self.resources_mut()?.receive_buffer = Some(buffer);
@@ -457,103 +492,110 @@ impl Session {
     }
     fn transfer(
         &mut self,
-        buffer: RegisteredBuffer,
-        length: usize,
-        receive: bool,
+        receive: Option<ControlBuffer>,
+        send: Option<ControlBuffer>,
         mut progress: Progress<'_>,
-    ) -> Result<(RegisteredBuffer, usize), SessionError> {
-        let r = self.inner.as_mut().ok_or(SessionError::InvalidState {
+    ) -> Result<[Option<ControlBuffer>; 2], SessionError> {
+        let deadline = self.deadline.ok_or(SessionError::InvalidState {
             operation: "transfer",
-            state: "closed",
+            state: "missing deadline",
         })?;
-        if r.pending.is_some() {
+        let r = self.resources_mut()?;
+        if r.pending.iter().any(Option::is_some) {
             return Err(SessionError::InvalidState {
                 operation: "transfer",
                 state: "operation pending",
             });
         }
-        let context = Context::new()?;
-        // Install ownership before posting. Neither timeout nor a native
-        // error removes it; only completion or successful EP close does.
-        r.pending = Some(PendingOperation {
-            buffer,
-            context,
-            kind: if receive { Kind::Receive } else { Kind::Send },
-        });
-        let deadline = self.deadline.ok_or(SessionError::InvalidState {
-            operation: "transfer",
-            state: "missing deadline",
-        })?;
-        loop {
-            if Instant::now() >= deadline {
-                return Err(SessionError::Timeout("submit transfer"));
+
+        let mut lengths = [0; 2];
+        let mut posted = [false; 2];
+        let mut completed = [None, None];
+        for (slot, buffer) in [receive, send].into_iter().enumerate() {
+            if let Some((buffer, length)) = buffer {
+                lengths[slot] = length;
+                r.pending[slot] = Some(PendingOperation {
+                    buffer,
+                    context: Context::new()?,
+                    kind: if slot == CONTROL_RX {
+                        Kind::Receive
+                    } else {
+                        Kind::Send
+                    },
+                });
             }
-            let p = r.pending.as_mut().ok_or(SessionError::InvalidState {
-                operation: "submit",
-                state: "no pending operation",
-            })?;
-            let ep = r.ep.handle.as_ptr()?;
-            let data = p.buffer.pointer()?;
-            let desc = p.buffer.descriptor()?;
-            let context = p.context.pointer();
-            // SAFETY: pending owns a fixed allocation, its live MR and stable
-            // context. length never exceeds this allocation. Ownership remains
-            // installed on submission error, timeout and incomplete transfer.
-            let code = unsafe {
-                if receive {
-                    d7y_rdma_post_recv(ep, data, length, desc, context)
-                } else {
-                    d7y_rdma_post_send(ep, data, length, desc, context)
-                }
-            };
-            if code == 0 {
-                break;
-            }
-            if unsafe { d7y_rdma_is_again(code) } == 0 {
-                check("post transfer", code)?;
-            }
-            // Poll both CQs to drive manual progress even when submission is
-            // backpressured. Nothing has been submitted for this context yet.
-            if r.tx.poll()?.is_some() || r.rx.poll()?.is_some() {
-                return Err(SessionError::Protocol(
-                    "unexpected completion before submission",
-                ));
-            }
-            Self::check_peer(r)?;
-            progress.wait(deadline, "submit transfer")?;
         }
-        loop {
-            for (is_rx, cq) in [(false, &r.tx), (true, &r.rx)] {
-                if let Some(event) = cq.poll()? {
-                    let p = r.pending.as_ref().ok_or(SessionError::InvalidState {
-                        operation: "complete",
-                        state: "no pending operation",
-                    })?;
-                    if event.context != p.context.pointer()
-                        || is_rx != matches!(p.kind, Kind::Receive)
-                        || unsafe { d7y_rdma_completion_matches(event.flags, p.kind as i32) } == 0
-                    {
-                        return Err(SessionError::CompletionMismatch {
-                            operation: p.kind.name(),
-                            queue: if is_rx { "receive" } else { "transmit" },
-                            flags: event.flags,
-                            context_matches: event.context == p.context.pointer(),
-                        });
+
+        while r.pending.iter().any(Option::is_some) {
+            if Instant::now() >= deadline {
+                return Err(SessionError::Timeout("control transfer"));
+            }
+            // If posting the receive is backpressured, don't send the request
+            // until its reply buffer is in place. Drive both queues meanwhile.
+            for slot in [CONTROL_RX, CONTROL_TX] {
+                let Some(operation) = r.pending[slot].as_mut().filter(|_| !posted[slot]) else {
+                    continue;
+                };
+                let ep = r.ep.handle.as_ptr()?;
+                let data = operation.buffer.pointer()?;
+                let desc = operation.buffer.descriptor()?;
+                let context = operation.context.pointer();
+                // SAFETY: the pending slot owns the buffer, live MR and context
+                // from before submission until completion or endpoint close.
+                let code = unsafe {
+                    if slot == CONTROL_RX {
+                        d7y_rdma_post_recv(ep, data, lengths[slot], desc, context)
+                    } else {
+                        d7y_rdma_post_send(ep, data, lengths[slot], desc, context)
                     }
-                    if is_rx && (event.length == 0 || event.length > length) {
+                };
+                if unsafe { d7y_rdma_is_again(code) } != 0 {
+                    break;
+                }
+                check("post control transfer", code)?;
+                posted[slot] = true;
+            }
+            for (slot, cq) in [(CONTROL_RX, &r.rx), (CONTROL_TX, &r.tx)] {
+                let Some(event) = cq.poll()? else {
+                    continue;
+                };
+                let operation = r.pending[slot]
+                    .as_ref()
+                    .filter(|_| posted[slot])
+                    .ok_or(SessionError::Protocol("unexpected control completion"))?;
+                let context_matches = event.context == operation.context.pointer();
+                if !context_matches
+                    || unsafe { d7y_rdma_completion_matches(event.flags, operation.kind as i32) }
+                        == 0
+                {
+                    return Err(SessionError::CompletionMismatch {
+                        operation: operation.kind.name(),
+                        queue: if slot == CONTROL_RX {
+                            "receive"
+                        } else {
+                            "transmit"
+                        },
+                        flags: event.flags,
+                        context_matches,
+                    });
+                }
+                let length = if slot == CONTROL_RX {
+                    if event.length == 0 || event.length > lengths[slot] {
                         return Err(SessionError::Protocol("received frame length mismatch"));
                     }
-                    let completed_length = if is_rx { event.length } else { length };
-                    let pending = r.pending.take().ok_or(SessionError::InvalidState {
-                        operation: "complete",
-                        state: "no pending operation",
-                    })?;
-                    return Ok((pending.buffer, completed_length));
-                }
+                    event.length
+                } else {
+                    lengths[slot]
+                };
+                completed[slot] = r.pending[slot].take().map(|entry| (entry.buffer, length));
+            }
+            if r.pending.iter().all(Option::is_none) {
+                break;
             }
             Self::check_peer(r)?;
-            progress.wait(deadline, "transfer completion")?;
+            progress.wait(deadline, "control transfer")?;
         }
+        Ok(completed)
     }
 
     fn check_peer(r: &Resources) -> Result<(), SessionError> {
@@ -601,10 +643,12 @@ impl Session {
             }
         }
         handle::try_close(&mut r.ep.handle)?;
-        if let Some(p) = r.pending.as_mut() {
-            p.buffer.try_close()?;
+        for slot in &mut r.pending {
+            if let Some(operation) = slot.as_mut() {
+                operation.buffer.try_close()?;
+            }
+            slot.take();
         }
-        r.pending.take();
         if let Some(reads) = r.reads.as_mut() {
             for entry in &mut reads.entries {
                 entry.value.buffer.try_close()?;

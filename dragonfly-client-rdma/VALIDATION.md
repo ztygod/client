@@ -189,6 +189,8 @@ Join the uploader CPU and RSS samples against the trial time ranges. Record
 revision, toolchain, provider and domain, system architecture, NIC and
 firmware, link speed and run settings alongside the CSV. The runner fails on a
 transport, checksum or write error, keeping fallback out of the RDMA samples.
+The runner and uploader accept `--rdma-timeout-secs`. Use the same value on
+both peers, record it with the results and keep any timed-out runs in the report.
 
 The current `dfget` minimum piece length is 4 MiB. The 64 KiB and 1 MiB results
 describe Storage transport behavior.

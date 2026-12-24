@@ -87,6 +87,9 @@ impl Session {
     pub fn send(&mut self, _: &[u8]) -> Result<(), SessionError> {
         Err(unavailable())
     }
+    pub fn exchange(&mut self, _: &[u8]) -> Result<Vec<u8>, SessionError> {
+        Err(unavailable())
+    }
     pub fn receive(&mut self) -> Result<Vec<u8>, SessionError> {
         Err(unavailable())
     }

@@ -91,6 +91,36 @@ fn decode_region(bytes: &[u8]) -> RemoteRegion {
         key: u64::from_be_bytes(bytes[16..24].try_into().unwrap()),
     }
 }
+
+#[test]
+fn control_exchange_completes_both_queues_and_reuses_registrations() {
+    let options = options();
+    let server_options = options.clone();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let budget = ResourceBudget::new(server_options.limits.clone()).unwrap();
+        let mut listener = Listener::bind_native(&server_options, budget.clone()).unwrap();
+        ready_tx.send(()).unwrap();
+        let mut session = listener.accept().unwrap();
+        assert_eq!(session.exchange(b"ready").unwrap(), b"request");
+        assert_eq!(session.exchange(b"acknowledged").unwrap(), b"released");
+        assert_eq!(session.receive().unwrap(), b"done");
+        session.try_close().unwrap();
+        assert_eq!(budget.usage().registered_bytes, 0);
+    });
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let budget = ResourceBudget::new(options.limits.clone()).unwrap();
+    let mut session = connect(&options, budget.clone());
+    assert_eq!(session.exchange(b"request").unwrap(), b"ready");
+    let initial = budget.usage().registered_bytes;
+    assert_eq!(session.exchange(b"released").unwrap(), b"acknowledged");
+    assert_eq!(budget.usage().registered_bytes, initial);
+    session.send(b"done").unwrap();
+    session.try_close().unwrap();
+    assert_eq!(budget.usage().registered_bytes, 0);
+    server.join().unwrap();
+}
+
 #[test]
 fn repeated_reads_reuse_control_and_local_registrations() {
     let options = options();
@@ -192,7 +222,7 @@ fn timeout_retains_pending_memory_until_endpoint_closes() {
     let mut session = connect(&options, budget.clone());
     session.timeout = Duration::from_millis(100);
     assert!(matches!(session.receive(), Err(SessionError::Timeout(_))));
-    assert!(session.resources().unwrap().pending.is_some());
+    assert!(session.resources().unwrap().pending[CONTROL_RX].is_some());
     assert!(matches!(
         session.send(b"retry"),
         Err(SessionError::InvalidState {

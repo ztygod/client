@@ -197,11 +197,11 @@ impl RdmaClient {
         let reply = connection
             .worker
             .execute(move |session| {
-                session.send(&request)?;
-                let (metadata, export) = match rdma::decode_response(&session.receive()?, kind)? {
-                    Ok(value) => value,
-                    Err(err) => return Ok(Err(err)),
-                };
+                let (metadata, export) =
+                    match rdma::decode_response(&session.exchange(&request)?, kind)? {
+                        Ok(value) => value,
+                        Err(err) => return Ok(Err(err)),
+                    };
                 if metadata.number != number {
                     return Err(SessionError::Protocol("RDMA piece number mismatch"));
                 }
@@ -219,8 +219,7 @@ impl RdmaClient {
                 // Release promises that the matching Read completed and that
                 // no further operation will use this export.
                 let release = rdma::encode_release(export.id);
-                session.send(&release)?;
-                if session.receive()? != release {
+                if session.exchange(&release)? != release {
                     return Err(SessionError::Protocol(
                         "invalid RDMA release acknowledgement",
                     ));

@@ -141,7 +141,7 @@ impl Session {
             let length = region.validate(options.max_in_flight_bytes)?;
             self.validate_length(length)?;
         }
-        if self.resources()?.pending.is_some()
+        if self.resources()?.pending.iter().any(Option::is_some)
             || self
                 .resources()?
                 .reads

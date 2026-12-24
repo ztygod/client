@@ -26,6 +26,7 @@ use dragonfly_client_metric::{
     collect_upload_piece_started_metrics, collect_upload_piece_traffic_metrics,
 };
 use dragonfly_client_rdma::{Listener, ResourceBudget, Session, SessionError};
+use dragonfly_client_util::digest::{Algorithm, Digest};
 use dragonfly_client_util::shutdown::Shutdown;
 use leaky_bucket::RateLimiter;
 use std::net::SocketAddr;
@@ -239,20 +240,33 @@ impl RdmaServer {
             return Err(SessionError::Cancelled);
         }
 
+        // Hard-linked persistent imports can have metadata without a digest.
+        // Compute it from the exported bytes so the client still verifies the
+        // complete piece, including data imported before this transfer existed.
+        let cost = piece.cost().unwrap_or_default();
+        let digest = if piece.digest.is_empty() && request.kind != PieceKind::Regular {
+            Digest::new(
+                Algorithm::Crc32,
+                crc32fast::hash(buffer.as_mut_slice()).to_string(),
+            )
+            .to_string()
+        } else {
+            piece.digest
+        };
         let metadata = PieceMetadata {
             number: piece.number,
             offset: piece.offset,
             length: piece.length,
-            cost: piece.cost().unwrap_or_default(),
-            digest: piece.digest,
+            cost,
+            digest,
             parent_id: piece.parent_id.unwrap_or_default(),
             traffic_type: TrafficType::RemotePeer as u8,
             created_at: piece.created_at,
         };
         let export = session.export_buffer(buffer)?;
-        session.send(&rdma::encode_ready(request.kind, metadata, export))?;
+        let ready = rdma::encode_ready(request.kind, metadata, export);
         let release = rdma::encode_release(export.id);
-        if session.receive()? != release {
+        if session.exchange(&ready)? != release {
             return Err(SessionError::Protocol("invalid RDMA release"));
         }
         // SAFETY: deployment must restrict this listener to trusted peers.

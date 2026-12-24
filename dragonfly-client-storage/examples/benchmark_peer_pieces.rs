@@ -90,6 +90,9 @@ struct Endpoints {
     rdma_addr: Option<SocketAddr>,
     #[arg(long)]
     rdma_domain: Option<String>,
+    /// RDMA transaction timeout in seconds, applied on both peers.
+    #[arg(long, default_value_t = Rdma::default().timeout.as_secs(), value_parser = clap::value_parser!(u64).range(1..=600))]
+    rdma_timeout_secs: u64,
     #[arg(long, default_value = "768MiB")]
     max_registered_bytes: ByteSize,
 }
@@ -99,6 +102,7 @@ impl Endpoints {
         Rdma {
             domain: self.rdma_domain.clone(),
             max_registered_bytes: self.max_registered_bytes,
+            timeout: Duration::from_secs(self.rdma_timeout_secs),
             ..Rdma::default()
         }
     }
