@@ -24,6 +24,8 @@ pub mod error;
 pub mod limits;
 pub mod resource;
 pub mod session;
+#[doc(hidden)]
+pub mod timing;
 pub mod worker;
 
 #[cfg(all(target_os = "linux", feature = "rdma"))]

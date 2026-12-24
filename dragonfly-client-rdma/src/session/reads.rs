@@ -20,6 +20,7 @@
 use super::*;
 use crate::resource::completion::operation::{Completion, CQ_BATCH_SIZE};
 use crate::session::read::ReadWindow;
+use crate::timing::Stage;
 use crate::{CompletedRead, ReadOptions};
 
 const MAX_READ_BATCH: usize = 65_536;
@@ -176,6 +177,7 @@ impl Session {
         let mut draining = false;
         let mut progress = Progress::default();
         let mut completions = [Completion::default(); CQ_BATCH_SIZE];
+        let mut single_read_cq = None;
         loop {
             if draining {
                 // EAGAIN means this operation was not accepted. Its context and
@@ -255,6 +257,7 @@ impl Session {
                 // SAFETY: the window already owns this exclusively writable
                 // allocation, MR and stable context; no lease exists before its
                 // matching completion. Failed posts retain ownership in Resources.
+                let submit = (regions.len() == 1).then(|| Stage::new("read_submit"));
                 let code = unsafe {
                     d7y_rdma_post_read(
                         ep,
@@ -266,7 +269,13 @@ impl Session {
                         read.context.pointer(),
                     )
                 };
+                if let Some(submit) = submit {
+                    let _ = submit.finish(check("post pipelined Read", code));
+                }
                 if code == 0 {
+                    if regions.len() == 1 {
+                        single_read_cq = Some(Stage::new("read_cq"));
+                    }
                     read.posted = true;
                     next += 1;
                     advanced = true;
@@ -305,6 +314,9 @@ impl Session {
                             flags: event.flags,
                             context_matches: matched,
                         });
+                    }
+                    if let Some(wait) = single_read_cq.take() {
+                        let _ = wait.finish(Ok::<_, SessionError>(()));
                     }
                     let entry = self.window_mut()?.take(event.context as usize)?;
                     // The matching successful CQ entry ends the provider's write

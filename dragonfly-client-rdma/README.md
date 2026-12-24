@@ -86,6 +86,25 @@ payload remains charged until Storage drops the last lease. Storage does not
 cache deregistered export allocations across connections.
 Set a budget with room for payloads and control buffers before raising concurrency.
 
+Outgoing RDMA can be limited independently with `maxInFlightPieces` and
+`maxInFlightBytes`. Both default to zero, which leaves existing admission
+behavior in place. The piece cap cannot exceed `maxSessions`. The byte cap is
+an exact payload limit (maximum 4 GiB minus one byte). If either cap is set,
+the RDMA timeout covers admission, session checkout, I/O and release. A piece
+larger than the byte cap fails immediately under the normal RDMA mode policy.
+The native registration budget still accounts for control buffers and data
+held by Storage after the transfer has left admission.
+
+For the measured 4 MiB Soft-RoCE workload, `maxInFlightPieces: 2` and
+`maxInFlightBytes: 8MiB` provide a starting point. See the
+[performance analysis](../docs/rdma-performance-2026-12-24.md) for throughput,
+tail latency and failure rates at higher offered concurrency.
+
+Set the tracing filter `dragonfly_rdma_perf=debug` to record per-piece
+stages. For the Storage benchmark, set `D7Y_RDMA_PERF=1` and collect stderr
+with the CSV output. The example accepts `--protocol rdma` for an RDMA-only
+run and emits all attempted piece outcomes, including errors.
+
 The `rdma_download_piece_total` metric has an `outcome` label for success,
 unavailability, transfer fallback, digest fallback, and failure. The
 `rdma_sessions`, `rdma_registered_bytes`, `rdma_registered_regions`,

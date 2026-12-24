@@ -16,6 +16,7 @@
 
 //! Async command boundary for a thread-affine native Session.
 
+use crate::timing::Stage;
 use crate::{ResourceBudget, Session, SessionError, SessionOptions};
 use tokio::sync::{mpsc, oneshot};
 
@@ -102,17 +103,32 @@ impl SessionWorker {
         &mut self,
         operation: impl FnOnce(&mut Session) -> Result<T, SessionError> + Send + 'static,
     ) -> Result<T, SessionError> {
-        let deadline = std::time::Instant::now() + self.timeout;
+        self.execute_until(std::time::Instant::now() + self.timeout, operation)
+            .await
+    }
+
+    /// Include an application admission wait in the native request deadline.
+    pub async fn execute_until<T: Send + 'static>(
+        &mut self,
+        deadline: std::time::Instant,
+        operation: impl FnOnce(&mut Session) -> Result<T, SessionError> + Send + 'static,
+    ) -> Result<T, SessionError> {
         let (reply, result) = oneshot::channel();
+        let queue = Stage::new("worker_queue");
+        let span = tracing::Span::current();
         let job = Box::new(move |session: &mut Session| {
+            let _entered = span.enter();
             if reply.is_closed() {
                 return;
             }
-            let value = if std::time::Instant::now() >= deadline {
+            let admitted = if std::time::Instant::now() >= deadline {
                 Err(SessionError::Timeout("worker queue"))
             } else {
-                session.transaction_until(deadline, operation)
+                Ok(())
             };
+            let value = queue
+                .finish(admitted)
+                .and_then(|()| session.transaction_until(deadline, operation));
             let _ = reply.send(value);
         });
         // Queue admission consumes the same deadline as the native transaction.

@@ -1164,7 +1164,15 @@ impl Piece {
             }
         };
 
-        match self.write_parent_piece(piece, content).await {
+        let started = tracing::enabled!(target: "dragonfly_rdma_perf", tracing::Level::DEBUG)
+            .then(std::time::Instant::now);
+        let result = self.write_parent_piece(piece, content).await;
+        if let Some(started) = started {
+            tracing::debug!(target: "dragonfly_rdma_perf", task_id = %piece.task_id,
+                number = piece.number, length = piece.length, phase = "validate_write",
+                elapsed_us = started.elapsed().as_micros() as u64, success = result.is_ok());
+        }
+        match result {
             Ok(metadata) => {
                 collect_rdma_download_piece_metrics("success");
                 debug!(parent = %piece.parent.id, piece = piece.number, "downloaded piece over RDMA");

@@ -20,7 +20,7 @@ use bytesize::ByteSize;
 use clap::{Args, Parser, Subcommand};
 use dragonfly_client_config::dfdaemon::{Config, Rdma};
 use dragonfly_client_core::{Error, Result};
-use dragonfly_client_rdma::MAX_TRANSFER_SIZE;
+use dragonfly_client_rdma::{timing::Stage, MAX_TRANSFER_SIZE};
 use dragonfly_client_storage::{
     client::{rdma::RdmaClient, tcp::TCPClient, PieceContentStream},
     rdma::PieceKind,
@@ -33,18 +33,26 @@ use dragonfly_client_util::{
     ratelimiter::new_bandwidth_limiter,
     shutdown::{shutdown_signal, Shutdown},
 };
-use futures::{stream, StreamExt, TryStreamExt};
+use futures::{stream, StreamExt};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tempfile::tempdir_in;
 use tokio::sync::mpsc;
+use tracing::Instrument;
 
 #[derive(Parser)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum, PartialEq, Eq)]
+enum Protocol {
+    Both,
+    Tcp,
+    Rdma,
 }
 
 #[derive(Subcommand)]
@@ -67,6 +75,8 @@ enum Command {
         concurrency: Vec<u32>,
         #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..))]
         repeats: u32,
+        #[arg(long, value_enum, default_value = "both")]
+        protocol: Protocol,
     },
 }
 
@@ -95,6 +105,10 @@ struct Endpoints {
     rdma_timeout_secs: u64,
     #[arg(long, default_value = "768MiB")]
     max_registered_bytes: ByteSize,
+    #[arg(long, default_value_t = 0)]
+    max_in_flight_pieces: u16,
+    #[arg(long, default_value = "0B")]
+    max_in_flight_bytes: ByteSize,
 }
 
 impl Endpoints {
@@ -102,6 +116,8 @@ impl Endpoints {
         Rdma {
             domain: self.rdma_domain.clone(),
             max_registered_bytes: self.max_registered_bytes,
+            max_in_flight_pieces: self.max_in_flight_pieces,
+            max_in_flight_bytes: self.max_in_flight_bytes,
             timeout: Duration::from_secs(self.rdma_timeout_secs),
             ..Rdma::default()
         }
@@ -251,9 +267,14 @@ async fn run(
     endpoints: Endpoints,
     concurrency: Vec<u32>,
     repeats: u32,
+    selection: Protocol,
 ) -> Result<()> {
     validate(&workload)?;
-    println!("protocol,piece_bytes,concurrency,repeat,started_unix_ms,bytes,seconds,mib_per_second,p50_ms,p95_ms,client_cpu_seconds");
+    if selection == Protocol::Rdma && endpoints.rdma_addr.is_none() {
+        return Err(Error::InvalidParameter);
+    }
+    let mut any_failed = false;
+    println!("protocol,piece_bytes,concurrency,repeat,started_unix_ms,bytes,seconds,mib_per_second,p50_ms,p95_ms,client_cpu_seconds,p99_ms,max_ms,succeeded,failed,attempted_p99_ms,attempted_max_ms");
     let config = Arc::new(Config::default());
     for length in workload.sizes.iter().map(ByteSize::as_u64) {
         let digest = Digest::new(
@@ -264,11 +285,13 @@ async fn run(
         let task = task_id(length);
         let total_bytes = u64::from(workload.pieces) * length;
         for concurrent in &concurrency {
-            let mut transports = [("tcp", Vec::new()), ("rdma", Vec::new())];
+            let mut transports = ["tcp", "rdma"];
             for rep in 1..=repeats {
-                for (protocol, speeds) in &mut transports {
-                    let protocol = *protocol;
-                    if protocol == "rdma" && endpoints.rdma_addr.is_none() {
+                for protocol in transports {
+                    if (protocol == "rdma"
+                        && (endpoints.rdma_addr.is_none() || selection == Protocol::Tcp))
+                        || (protocol == "tcp" && selection == Protocol::Rdma)
+                    {
                         continue;
                     }
                     let client = match (protocol, endpoints.rdma_addr) {
@@ -292,49 +315,63 @@ async fn run(
                         .as_millis();
                     let cpu = cpu_seconds()?;
                     let start = Instant::now();
-                    let mut latencies = stream::iter(0..workload.pieces)
+                    let samples = stream::iter(0..workload.pieces)
                         .map(|number| {
-                            download_and_write(
-                                &client,
-                                &storage,
-                                &task,
-                                &digest,
-                                number,
-                                length,
-                                config.storage.write_piece_timeout,
-                            )
+                            let (client, storage, task, digest) = (&client, &storage, &task, &digest);
+                            let write_timeout = config.storage.write_piece_timeout;
+                            async move {
+                                let started = Instant::now();
+                                let result = download_and_write(
+                                    client, storage, task, digest, number, length, write_timeout,
+                                ).await;
+                                (number, started.elapsed(), result)
+                            }
+                            .instrument(tracing::debug_span!(target: "dragonfly_rdma_perf", "benchmark_piece",
+                                protocol, length, concurrent, rep, number))
                         })
                         .buffer_unordered(*concurrent as usize)
-                        .try_collect::<Vec<_>>()
-                        .await?;
+                        .collect::<Vec<_>>()
+                        .await;
                     let elapsed = start.elapsed().as_secs_f64();
                     let cpu = cpu_seconds()? - cpu;
-                    storage.download_task_finished(&task)?;
+                    let mut latencies = Vec::new();
+                    let mut attempted = Vec::new();
+                    for (number, elapsed, result) in samples {
+                        let status = if result.is_ok() { "ok" } else { "error" };
+                        if result.is_ok() {
+                            latencies.push(elapsed);
+                        }
+                        attempted.push(elapsed);
+                        eprintln!("piece_sample protocol={protocol} bytes={length} concurrency={concurrent} repeat={rep} piece={number} elapsed_us={} status={status} error={:?}",
+                            elapsed.as_micros(), result.err().map(|err| err.to_string()));
+                    }
                     latencies.sort_unstable();
-                    let percentile_ms = |percentile: usize| {
-                        let rank = (latencies.len() * percentile).div_ceil(100);
-                        latencies[rank - 1].as_secs_f64() * 1000.0
+                    attempted.sort_unstable();
+                    let percentile_ms = |samples: &[Duration], percentile: usize| {
+                        let rank = (samples.len() * percentile).div_ceil(100);
+                        rank.checked_sub(1)
+                            .map(|index| format!("{:.3}", samples[index].as_secs_f64() * 1000.0))
+                            .unwrap_or_default()
                     };
-                    let speed = total_bytes as f64 / (1024.0 * 1024.0 * elapsed);
-                    println!("{protocol},{length},{concurrent},{rep},{epoch},{total_bytes},{elapsed:.6},{speed:.3},{:.3},{:.3},{cpu:.6}", percentile_ms(50), percentile_ms(95));
-                    speeds.push(speed);
+                    let succeeded = latencies.len();
+                    let failed = workload.pieces as usize - succeeded;
+                    if failed == 0 {
+                        storage.download_task_finished(&task)?;
+                    }
+                    any_failed |= failed > 0;
+                    let bytes = length * succeeded as u64;
+                    let speed = bytes as f64 / (1024.0 * 1024.0 * elapsed);
+                    println!("{protocol},{length},{concurrent},{rep},{epoch},{bytes},{elapsed:.6},{speed:.3},{},{},{cpu:.6},{},{},{succeeded},{failed},{},{}",
+                        percentile_ms(&latencies, 50), percentile_ms(&latencies, 95),
+                        percentile_ms(&latencies, 99), percentile_ms(&latencies, 100),
+                        percentile_ms(&attempted, 99), percentile_ms(&attempted, 100));
                 }
                 transports.reverse();
             }
-            for (protocol, speeds) in transports {
-                if speeds.is_empty() {
-                    continue;
-                }
-                let mean = speeds.iter().sum::<f64>() / f64::from(repeats);
-                let deviation = (speeds
-                    .iter()
-                    .map(|speed| (speed - mean).powi(2))
-                    .sum::<f64>()
-                    / f64::from(repeats))
-                .sqrt();
-                eprintln!("{protocol} {length} bytes at {concurrent} concurrent: {mean:.3} ± {deviation:.3} MiB/s (population SD)");
-            }
         }
+    }
+    if any_failed {
+        return Err(Error::Unknown("one or more benchmark pieces failed".into()));
     }
     Ok(())
 }
@@ -347,8 +384,7 @@ async fn download_and_write(
     number: u32,
     length: u64,
     timeout: Duration,
-) -> Result<Duration> {
-    let start = Instant::now();
+) -> Result<()> {
     let offset = u64::from(number) * length;
     let id = storage.piece_id(task, number);
     storage
@@ -360,23 +396,33 @@ async fn download_and_write(
             "unexpected fixture metadata for piece {number}"
         )));
     }
-    storage
-        .download_piece_from_parent_finished(
-            &id,
-            task,
-            offset,
-            length,
-            &digest,
-            "benchmark",
-            &mut content,
-            timeout,
-        )
-        .await?;
-    Ok(start.elapsed())
+    let validate_write = Stage::new("validate_write");
+    validate_write.finish(
+        storage
+            .download_piece_from_parent_finished(
+                &id,
+                task,
+                offset,
+                length,
+                &digest,
+                "benchmark",
+                &mut content,
+                timeout,
+            )
+            .await,
+    )?;
+    Ok(())
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::var("D7Y_RDMA_PERF").as_deref() == Ok("1") {
+        tracing_subscriber::fmt()
+            .with_env_filter("dragonfly_rdma_perf=debug")
+            .with_ansi(false)
+            .with_writer(std::io::stderr)
+            .init();
+    }
     match Cli::parse().command {
         Command::Serve {
             workload,
@@ -387,6 +433,7 @@ async fn main() -> Result<()> {
             endpoints,
             concurrency,
             repeats,
-        } => run(workload, endpoints, concurrency, repeats).await,
+            protocol,
+        } => run(workload, endpoints, concurrency, repeats, protocol).await,
     }
 }

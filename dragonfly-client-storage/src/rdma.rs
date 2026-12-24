@@ -65,6 +65,18 @@ pub(crate) fn budget(config: &Rdma) -> Result<ResourceBudget, SessionError> {
     })
 }
 
+pub(crate) fn record_usage(budget: &ResourceBudget) {
+    if tracing::enabled!(target: "dragonfly_rdma_perf", tracing::Level::DEBUG) {
+        record_snapshot(budget.usage());
+    }
+}
+
+pub(crate) fn record_snapshot(usage: dragonfly_client_rdma::ResourceUsage) {
+    tracing::debug!(target: "dragonfly_rdma_perf",
+        sessions = usage.sessions, reserved_bytes = usage.registered_bytes,
+        reserved_regions = usage.registered_regions, cleanup_failures = usage.cleanup_failures);
+}
+
 pub(crate) fn options(config: &Rdma, addr: SocketAddr) -> SessionOptions {
     let mut options = SessionOptions::new(addr.ip().to_string(), addr.port());
     options.domain.clone_from(&config.domain);

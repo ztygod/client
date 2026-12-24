@@ -20,6 +20,7 @@ use super::handle::{self, OwnedHandle};
 use super::Domain;
 use crate::ffi::raw::*;
 use crate::session::read::ReadStorage;
+use crate::timing::Stage;
 use crate::{CompletedRead, ResourceError, SessionError};
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -52,7 +53,12 @@ impl RegisteredBuffer {
         permit: crate::limits::Permit,
     ) -> Result<Self, SessionError> {
         let raw = domain.inner.as_ptr()?;
-        let mr = handle::own(
+        let registration = Stage::new(if remote_read {
+            "export_mr_register"
+        } else {
+            "local_mr_register"
+        });
+        let mr = registration.finish(handle::own(
             vec![Arc::clone(&domain.inner)],
             "MR",
             "fi_mr_reg",
@@ -68,7 +74,7 @@ impl RegisteredBuffer {
                     out,
                 )
             },
-        )?;
+        ))?;
         Ok(Self {
             inner: Some(BufferInner {
                 mr,
@@ -126,7 +132,7 @@ impl RegisteredBuffer {
     /// Returns storage only after the native MR is successfully deregistered.
     pub(crate) fn deregister(&mut self) -> Result<Option<Box<[u8]>>, ResourceError> {
         if let Some(inner) = self.inner.as_mut() {
-            handle::try_close(&mut inner.mr)?;
+            Stage::new("mr_deregister").finish(handle::try_close(&mut inner.mr))?;
         }
         // A completed lease may outlive native deregistration. Its storage and
         // admission permit remain alive, but it retains no native dependency.

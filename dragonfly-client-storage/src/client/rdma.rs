@@ -19,6 +19,7 @@ use crate::rdma::{self, PieceKind};
 use bytes::Bytes;
 use dragonfly_client_config::dfdaemon::Rdma;
 use dragonfly_client_core::{Error, Result};
+use dragonfly_client_rdma::timing::Stage;
 use dragonfly_client_rdma::{
     probe, ProbeOptions, ProbeResult, ResourceBudget, SessionError, SessionWorker,
 };
@@ -52,10 +53,72 @@ struct Sessions {
     retry_at: LruCache<SocketAddr, Instant>,
 }
 
+struct Admission {
+    pieces: Arc<Semaphore>,
+    bytes: Option<(Arc<Semaphore>, u32)>,
+}
+
+impl Admission {
+    fn new(config: &Rdma) -> Result<Option<Self>> {
+        let count = config.max_in_flight_pieces;
+        let bytes = config.max_in_flight_bytes.as_u64();
+        if count == 0 && bytes == 0 {
+            return Ok(None);
+        }
+        if count > config.max_sessions {
+            return Err(Error::Rdma("maxInFlightPieces exceeds maxSessions".into()));
+        }
+        let bytes = u32::try_from(bytes)
+            .ok()
+            .filter(|bytes| *bytes as usize <= Semaphore::MAX_PERMITS)
+            .ok_or_else(|| Error::Rdma("maxInFlightBytes exceeds the admission limit".into()))?;
+        let count = if count == 0 {
+            config.max_sessions
+        } else {
+            count
+        };
+        Ok(Some(Self {
+            pieces: Arc::new(Semaphore::new(usize::from(count))),
+            bytes: (bytes > 0).then(|| (Arc::new(Semaphore::new(bytes as usize)), bytes)),
+        }))
+    }
+
+    async fn acquire(
+        &self,
+        length: u64,
+    ) -> Result<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>)> {
+        if let Some((_, limit)) = self.bytes.as_ref() {
+            if length > u64::from(*limit) {
+                return Err(Error::Rdma(format!(
+                    "piece length {length} exceeds maxInFlightBytes {limit}"
+                )));
+            }
+        }
+        let pieces = self
+            .pieces
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("admission is never closed");
+        let bytes = match self.bytes.as_ref() {
+            Some((limit, _)) => Some(
+                limit
+                    .clone()
+                    .acquire_many_owned(length as u32)
+                    .await
+                    .expect("admission is never closed"),
+            ),
+            None => None,
+        };
+        Ok((pieces, bytes))
+    }
+}
+
 /// An RDMA client that reuses idle sessions across all peer piece downloads.
 pub struct RdmaClient {
     config: Rdma,
     budget: ResourceBudget,
+    admission: Option<Admission>,
     slots: Arc<Semaphore>,
     sessions: Arc<Mutex<Sessions>>,
 }
@@ -67,6 +130,7 @@ impl RdmaClient {
             return Err(Error::Rdma("timeout must be in (0, 600] seconds".into()));
         }
 
+        let admission = Admission::new(config)?;
         let options = ProbeOptions {
             domain: config.domain.clone(),
             ..ProbeOptions::default()
@@ -98,6 +162,7 @@ impl RdmaClient {
         Ok(Self {
             config: config.clone(),
             budget,
+            admission,
             slots,
             sessions,
         })
@@ -117,13 +182,15 @@ impl RdmaClient {
     }
 
     async fn checkout(&self, addr: SocketAddr) -> Result<Connection> {
-        let mut sessions = self.sessions.lock().await;
+        let acquire = Stage::new("session_pool_lock");
+        let mut sessions = acquire.finish(Ok::<_, Error>(self.sessions.lock().await))?;
         Self::expire_idle(&mut sessions.idle);
         if let Some(index) = sessions
             .idle
             .iter()
             .rposition(|session| session.addr == addr)
         {
+            tracing::debug!(target: "dragonfly_rdma_perf", reused = true);
             return Ok(sessions
                 .idle
                 .remove(index)
@@ -166,7 +233,10 @@ impl RdmaClient {
         };
 
         let options = rdma::options(&self.config, addr);
-        match SessionWorker::connect_with_budget(options, 1, self.budget.clone()).await {
+        let connect = Stage::new("session_connect");
+        match connect
+            .finish(SessionWorker::connect_with_budget(options, 1, self.budget.clone()).await)
+        {
             Ok(worker) => Ok(Connection { worker, slot }),
             Err(err) => {
                 if !matches!(err, SessionError::ResourceLimit { .. }) {
@@ -182,7 +252,7 @@ impl RdmaClient {
     }
 
     /// Reads a complete piece and confirms release before giving storage the payload.
-    #[instrument(level = "debug", skip_all, fields(%addr, number))]
+    #[instrument(target = "dragonfly_rdma_perf", level = "debug", skip_all, fields(%addr, %task_id, number, length))]
     pub async fn download_piece(
         &self,
         addr: SocketAddr,
@@ -192,46 +262,81 @@ impl RdmaClient {
         offset: u64,
         length: u64,
     ) -> Result<(PieceContentStream, u64, String)> {
-        let mut connection = self.checkout(addr).await?;
+        let deadline = self
+            .admission
+            .as_ref()
+            .map(|_| Instant::now() + self.config.timeout);
+        let (mut connection, admission_permits) = match (&self.admission, deadline) {
+            (Some(admission), Some(deadline)) => {
+                let admission_wait = Stage::new("admission_wait");
+                let permits = admission_wait.finish(
+                    tokio::time::timeout_at(deadline.into(), admission.acquire(length))
+                        .await
+                        .map_err(|_| Error::Rdma("RDMA admission timed out".into()))
+                        .and_then(|result| result),
+                )?;
+                let checkout = Stage::new("session_checkout");
+                let connection = checkout.finish(
+                    tokio::time::timeout_at(deadline.into(), self.checkout(addr))
+                        .await
+                        .map_err(|_| Error::Rdma("RDMA session checkout timed out".into()))
+                        .and_then(|result| result),
+                )?;
+                (connection, Some(Arc::new(permits)))
+            }
+            _ => {
+                let checkout = Stage::new("session_checkout");
+                (checkout.finish(self.checkout(addr).await)?, None)
+            }
+        };
+        rdma::record_usage(&self.budget);
         let request = rdma::encode_request(kind, task_id, number);
-        let reply = connection
-            .worker
-            .execute(move |session| {
-                let (metadata, export) =
-                    match rdma::decode_response(&session.exchange(&request)?, kind)? {
-                        Ok(value) => value,
-                        Err(err) => return Ok(Err(err)),
-                    };
-                if metadata.number != number {
-                    return Err(SessionError::Protocol("RDMA piece number mismatch"));
-                }
-                if metadata.offset != offset {
-                    return Err(SessionError::Protocol("RDMA piece offset mismatch"));
-                }
-                if metadata.length != length {
-                    return Err(SessionError::Protocol("RDMA piece length mismatch"));
-                }
-                if metadata.digest.is_empty() {
-                    return Err(SessionError::Protocol("RDMA piece digest is missing"));
-                }
+        // If the async caller is cancelled, the native owner still holds admission
+        // until the transfer returns. The caller keeps its share through pool return.
+        let worker_permits = admission_permits.clone();
+        let transfer = move |session: &mut dragonfly_client_rdma::Session| {
+            let _permits = worker_permits;
+            let (metadata, export) = match rdma::decode_response(
+                &Stage::new("request_ready").finish(session.exchange(&request))?,
+                kind,
+            )? {
+                Ok(value) => value,
+                Err(err) => return Ok(Err(err)),
+            };
+            if metadata.number != number {
+                return Err(SessionError::Protocol("RDMA piece number mismatch"));
+            }
+            if metadata.offset != offset {
+                return Err(SessionError::Protocol("RDMA piece offset mismatch"));
+            }
+            if metadata.length != length {
+                return Err(SessionError::Protocol("RDMA piece length mismatch"));
+            }
+            if metadata.digest.is_empty() {
+                return Err(SessionError::Protocol("RDMA piece digest is missing"));
+            }
 
-                let data = session.read_lease(export.region)?;
-                // Release promises that the matching Read completed and that
-                // no further operation will use this export.
-                let release = rdma::encode_release(export.id);
-                if session.exchange(&release)? != release {
-                    return Err(SessionError::Protocol(
-                        "invalid RDMA release acknowledgement",
-                    ));
-                }
-                session.clear_read_pool()?;
-                Ok(Ok((data, metadata.digest)))
-            })
-            .await
-            .map_err(|err| match err {
-                SessionError::Cancelled => Error::RdmaCancelled,
-                _ => Error::Rdma(err.to_string()),
-            })?;
+            let data = Stage::new("read_total").finish(session.read_lease(export.region))?;
+            // Release promises that the matching Read completed and that
+            // no further operation will use this export.
+            let release = rdma::encode_release(export.id);
+            if Stage::new("release_ack").finish(session.exchange(&release))? != release {
+                return Err(SessionError::Protocol(
+                    "invalid RDMA release acknowledgement",
+                ));
+            }
+            Stage::new("read_pool_clear").finish(session.clear_read_pool())?;
+            Ok(Ok((data, metadata.digest)))
+        };
+        let reply = match deadline {
+            Some(deadline) => connection.worker.execute_until(deadline, transfer).await,
+            None => connection.worker.execute(transfer).await,
+        };
+        rdma::record_usage(&self.budget);
+        let reply = reply.map_err(|err| match err {
+            SessionError::Cancelled => Error::RdmaCancelled,
+            _ => Error::Rdma(err.to_string()),
+        })?;
 
         // A native error bypasses the idle pool. A Vortex status can reuse the session.
         self.sessions.lock().await.idle.push_back(IdleSession {
@@ -243,5 +348,40 @@ impl RdmaClient {
             reply.map_err(|err| Error::VortexProtocolStatus(err.code, err.message))?;
         let stream = stream::iter([Ok(Bytes::from_owner(data))]).boxed();
         Ok((stream, offset, digest))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytesize::ByteSize;
+
+    #[tokio::test]
+    async fn admission_enforces_both_limits_and_restores_cancelled_waits() {
+        let config = Rdma {
+            max_in_flight_pieces: 2,
+            max_in_flight_bytes: ByteSize::mib(8),
+            ..Rdma::default()
+        };
+        let admission = Admission::new(&config).unwrap().unwrap();
+        assert!(admission.acquire(ByteSize::mib(9).as_u64()).await.is_err());
+
+        let large = Arc::new(admission.acquire(ByteSize::mib(8).as_u64()).await.unwrap());
+        let native_owner = large.clone();
+        drop(large);
+        let wait = admission.acquire(1);
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        drop(native_owner);
+        let first = wait.await.unwrap();
+        let second = admission.acquire(1).await.unwrap();
+        {
+            let cancelled = admission.acquire(1);
+            tokio::pin!(cancelled);
+            assert!(futures::poll!(&mut cancelled).is_pending());
+        }
+        drop(first);
+        drop(second);
+        assert!(admission.acquire(ByteSize::mib(8).as_u64()).await.is_ok());
     }
 }

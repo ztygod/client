@@ -26,6 +26,7 @@ use crate::resource::completion::operation::{Context, Kind, PendingOperation};
 use crate::resource::endpoint::{Endpoint, EventQueue};
 use crate::resource::handle;
 use crate::resource::memory::RegisteredBuffer;
+use crate::timing::Stage;
 use crate::{CompletionQueue, CqOptions, Domain, Fabric, ResourceBudget, SessionError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -616,6 +617,7 @@ impl Session {
         let Some(r) = self.inner.as_mut() else {
             return Ok(());
         };
+        let cleanup = Stage::new("session_close");
         self.state = State::Failed;
         // Keep pending buffers and contexts until endpoint close succeeds.
         // Shutdown does not establish completion of posted operations.
@@ -684,7 +686,7 @@ impl Session {
         r.fabric.take();
         self.inner.take();
         self.state = State::Closed;
-        Ok(())
+        cleanup.finish(Ok(()))
     }
 }
 

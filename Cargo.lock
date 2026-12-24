@@ -1570,6 +1570,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "vortex-protocol",
  "walkdir",
 ]

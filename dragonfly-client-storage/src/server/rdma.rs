@@ -25,6 +25,7 @@ use dragonfly_client_metric::{
     collect_upload_piece_failure_metrics, collect_upload_piece_finished_metrics,
     collect_upload_piece_started_metrics, collect_upload_piece_traffic_metrics,
 };
+use dragonfly_client_rdma::timing::Stage;
 use dragonfly_client_rdma::{Listener, ResourceBudget, Session, SessionError};
 use dragonfly_client_util::digest::{Algorithm, Digest};
 use dragonfly_client_util::shutdown::Shutdown;
@@ -188,7 +189,11 @@ impl RdmaServer {
                 return Ok(None);
             }
         };
-        let result = runtime.block_on(async {
+        let span = tracing::debug_span!(target: "dragonfly_rdma_perf", "serve_piece",
+            task_id = %request.task_id, number = request.number);
+        let _entered = span.enter();
+        let open = Stage::new("server_open");
+        let result = open.finish(runtime.block_on(async {
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => Err(SessionError::Cancelled),
@@ -196,7 +201,7 @@ impl RdmaServer {
                     result.map_err(|_| SessionError::Timeout("open piece"))
                 }
             }
-        })?;
+        }))?;
         let (piece, reader) = match result {
             Ok(result) => result,
             Err(err) => {
@@ -214,7 +219,9 @@ impl RdmaServer {
             }
         };
 
-        let mut buffer = match session.reserve_export(piece.length as usize) {
+        let mut buffer = match Stage::new("server_reserve")
+            .finish(session.reserve_export(piece.length as usize))
+        {
             Ok(buffer) => buffer,
             Err(
                 err @ (SessionError::ResourceLimit { .. } | SessionError::MessageTooLarge { .. }),
@@ -228,7 +235,9 @@ impl RdmaServer {
             Err(err) => return Err(err),
         };
         let (file, offset, _) = reader.into_parts();
-        if let Err(err) = file.read_exact_at(buffer.as_mut_slice(), offset) {
+        if let Err(err) =
+            Stage::new("server_file_read").finish(file.read_exact_at(buffer.as_mut_slice(), offset))
+        {
             debug!(piece = request.number, %err, "RDMA could not read piece");
             session.send(&rdma::encode_error(VortexError::new(
                 Code::Internal,
@@ -263,17 +272,22 @@ impl RdmaServer {
             traffic_type: TrafficType::RemotePeer as u8,
             created_at: piece.created_at,
         };
-        let export = session.export_buffer(buffer)?;
+        let export = Stage::new("server_publish").finish(session.export_buffer(buffer))?;
+        if tracing::enabled!(target: "dragonfly_rdma_perf", tracing::Level::DEBUG) {
+            if let Ok(usage) = session.resource_usage() {
+                rdma::record_snapshot(usage);
+            }
+        }
         let ready = rdma::encode_ready(request.kind, metadata, export);
         let release = rdma::encode_release(export.id);
-        if session.exchange(&ready)? != release {
+        if Stage::new("server_ready_to_release").finish(session.exchange(&ready))? != release {
             return Err(SessionError::Protocol("invalid RDMA release"));
         }
         // SAFETY: deployment must restrict this listener to trusted peers.
         // The client sends Release after matching Read completion and discards
         // the address and key. The export ID only correlates the reply.
-        unsafe { session.release_export(export.id)? };
-        session.send(&release)?;
+        Stage::new("server_release").finish(unsafe { session.release_export(export.id) })?;
+        Stage::new("server_ack").finish(session.send(&release))?;
         Ok(Some(piece.length))
     }
 
