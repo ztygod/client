@@ -88,13 +88,14 @@ impl Listener {
         &mut self,
         timeout: std::time::Duration,
     ) -> Result<Session, SessionError> {
-        self.accept_session(timeout, None)
+        self.accept_session(timeout, None, false)
     }
 
     fn accept_session(
         &mut self,
         timeout: Duration,
         handshake_timeout: Option<Duration>,
+        post_initial_receive: bool,
     ) -> Result<Session, SessionError> {
         if timeout.is_zero() || timeout > std::time::Duration::from_secs(600) {
             return Err(SessionError::InvalidOptions(
@@ -132,6 +133,9 @@ impl Listener {
                         permit,
                         &mut endpoint_opened,
                     )?;
+                    if post_initial_receive {
+                        session.post_initial_receive(deadline)?;
+                    }
                     session.accept_connection(deadline)?;
                     Ok(session)
                 })();
@@ -153,8 +157,31 @@ impl Listener {
         timeout: Duration,
         serve: impl FnOnce(Session) + Send + 'static,
     ) -> Result<JoinHandle<()>, SessionError> {
+        self.spawn_session(timeout, false, serve)
+    }
+
+    /// Posts the first control receive before accepting. The worker must first
+    /// call Session::receive or Session::receive_idle to consume that request.
+    pub fn accept_and_spawn_receiving(
+        &mut self,
+        timeout: Duration,
+        serve: impl FnOnce(Session) + Send + 'static,
+    ) -> Result<JoinHandle<()>, SessionError> {
+        self.spawn_session(timeout, true, serve)
+    }
+
+    fn spawn_session(
+        &mut self,
+        timeout: Duration,
+        post_initial_receive: bool,
+        serve: impl FnOnce(Session) + Send + 'static,
+    ) -> Result<JoinHandle<()>, SessionError> {
         let handshake_timeout = self.options.timeout.min(Duration::from_secs(2));
-        let session = AcceptedSession(self.accept_session(timeout, Some(handshake_timeout))?);
+        let session = AcceptedSession(self.accept_session(
+            timeout,
+            Some(handshake_timeout),
+            post_initial_receive,
+        )?);
         thread::Builder::new()
             .name("dragonfly-rdma-upload".into())
             .spawn(move || session.run(serve))

@@ -56,6 +56,13 @@ impl Listener {
     ) -> Result<std::thread::JoinHandle<()>, SessionError> {
         Err(unavailable())
     }
+    pub fn accept_and_spawn_receiving(
+        &mut self,
+        timeout: Duration,
+        serve: impl FnOnce(Session) + Send + 'static,
+    ) -> Result<std::thread::JoinHandle<()>, SessionError> {
+        self.accept_and_spawn(timeout, serve)
+    }
     pub fn try_close(&mut self) -> Result<(), SessionError> {
         Err(unavailable())
     }
@@ -70,6 +77,13 @@ impl Session {
         _: crate::ResourceBudget,
     ) -> Result<Self, SessionError> {
         Self::connect(options)
+    }
+    pub(crate) fn connect_until(
+        options: &SessionOptions,
+        budget: crate::ResourceBudget,
+        _: std::time::Instant,
+    ) -> Result<Self, SessionError> {
+        Self::connect_with_budget(options, budget)
     }
     pub fn transaction<T>(
         &mut self,
@@ -113,14 +127,6 @@ impl Session {
         Err(unavailable())
     }
     pub fn resource_usage(&self) -> Result<crate::ResourceUsage, SessionError> {
-        Err(unavailable())
-    }
-    /// Returns an unavailable-platform error.
-    ///
-    /// # Safety
-    /// Portable callers must ensure that every peer has completed access and
-    /// discarded the export address and key before calling this API.
-    pub unsafe fn release_export(&mut self, _: ExportId) -> Result<bool, SessionError> {
         Err(unavailable())
     }
     pub fn read(&mut self, _: RemoteRegion) -> Result<Vec<u8>, SessionError> {

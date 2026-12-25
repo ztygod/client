@@ -45,6 +45,46 @@ fn region_bytes(region: RemoteRegion) -> Vec<u8> {
 }
 
 #[test]
+fn initial_receive_stays_registered_when_endpoint_close_fails() {
+    let options = options();
+    let server_options = options.clone();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (connected_tx, connected_rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let budget = ResourceBudget::new(server_options.limits.clone()).unwrap();
+        let mut listener = Listener::bind_native(&server_options, budget.clone()).unwrap();
+        ready_tx.send(()).unwrap();
+        let worker_budget = budget.clone();
+        let worker = listener
+            .accept_and_spawn_receiving(Duration::from_secs(5), move |mut session| {
+                connected_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let resources = session.inner.as_mut().unwrap();
+                assert!(resources.initial_receive_posted);
+                assert!(resources.pending[CONTROL_RX].is_some());
+                let reserved = worker_budget.usage().registered_bytes;
+                assert!(reserved > 0);
+                handle::fail_close_for_test(&mut resources.ep.handle, true);
+                assert!(session.try_close().is_err());
+                assert!(session.inner.as_ref().unwrap().pending[CONTROL_RX].is_some());
+                assert_eq!(worker_budget.usage().registered_bytes, reserved);
+                handle::fail_close_for_test(&mut session.inner.as_mut().unwrap().ep.handle, false);
+                session.try_close().unwrap();
+            })
+            .unwrap();
+        worker.join().unwrap();
+        listener.try_close().unwrap();
+        assert_eq!(budget.usage().sessions, 0);
+        assert_eq!(budget.usage().registered_bytes, 0);
+    });
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let budget = ResourceBudget::new(options.limits.clone()).unwrap();
+    let mut client = connect(&options, budget);
+    connected_tx.send(()).unwrap();
+    server.join().unwrap();
+    client.try_close().unwrap();
+}
+
+#[test]
 fn accepted_workers_progress_independently_and_release_the_shared_fabric() {
     let options = options();
     let server_options = options.clone();
@@ -56,7 +96,7 @@ fn accepted_workers_progress_independently_and_release_the_shared_fabric() {
         let workers: Vec<_> = (0..2)
             .map(|_| {
                 listener
-                    .accept_and_spawn(Duration::from_secs(5), |mut session| {
+                    .accept_and_spawn_receiving(Duration::from_secs(5), |mut session| {
                         let request = session
                             .receive_idle(Duration::from_secs(5), || false)
                             .unwrap();
@@ -1053,4 +1093,78 @@ fn segmented_read_does_not_reset_the_deadline_between_segments() {
 #[test]
 fn segmented_read_never_publishes_after_peer_disconnect() {
     verify_segmented_interruption(true);
+}
+
+#[test]
+fn release_ack_keeps_export_until_endpoint_closes() {
+    let mut options = options();
+    options.limits.max_message_size = 1024;
+    options.limits.max_registered_bytes = 6144;
+    let server_options = options.clone();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let budget = ResourceBudget::new(server_options.limits.clone()).unwrap();
+        let mut listener = Listener::bind_native(&server_options, budget.clone()).unwrap();
+        ready_tx.send(()).unwrap();
+        for case in 0..3 {
+            let mut session = listener.accept().unwrap();
+            let mut buffer = session.reserve_export(4096).unwrap();
+            buffer.as_mut_slice().fill(case);
+            let export = session.export_buffer(buffer).unwrap();
+            let expected = release_bytes(export.id);
+            let received = session.exchange(&exported_bytes(export));
+            match case {
+                0 => {
+                    assert_eq!(received.unwrap(), expected);
+                    let duplicate = session.exchange(b"ack").unwrap();
+                    assert_eq!(duplicate, expected);
+                    assert!(matches!(
+                        session.reserve_export(1),
+                        Err(SessionError::ResourceLimit { .. })
+                    ));
+                }
+                1 => assert_ne!(received.unwrap(), expected),
+                _ => assert!(received.is_err()),
+            }
+            let reserved = budget.usage().registered_bytes;
+            assert!(reserved >= 4096);
+            handle::fail_close_for_test(&mut session.inner.as_mut().unwrap().ep.handle, true);
+            assert!(session.try_close().is_err());
+            assert_eq!(budget.usage().registered_bytes, reserved);
+            assert_eq!(budget.usage().sessions, 1);
+            handle::fail_close_for_test(&mut session.inner.as_mut().unwrap().ep.handle, false);
+            session.try_close().unwrap();
+            assert_eq!(budget.usage().registered_bytes, 0);
+            assert_eq!(budget.usage().sessions, 0);
+        }
+        listener.try_close().unwrap();
+    });
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let budget = ResourceBudget::new(options.limits.clone()).unwrap();
+    let mut previous = None;
+    for case in 0..3 {
+        let mut session = connect(&options, budget.clone());
+        let export = decode_export(&session.receive().unwrap());
+        assert_ne!(previous, Some(export.id));
+        previous = Some(export.id);
+        match case {
+            0 => {
+                assert_eq!(session.read(export.region).unwrap(), vec![case; 4096]);
+                assert_eq!(session.exchange(&release_bytes(export.id)).unwrap(), b"ack");
+                session.send(&release_bytes(export.id)).unwrap();
+                let _ = session.receive();
+            }
+            1 => {
+                let wrong = ExportId {
+                    generation: export.id.generation + 1,
+                    ..export.id
+                };
+                session.send(&release_bytes(wrong)).unwrap();
+                assert!(session.receive().is_err());
+            }
+            _ => {}
+        }
+        session.try_close().unwrap();
+    }
+    server.join().unwrap();
 }

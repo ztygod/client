@@ -44,6 +44,7 @@ use vortex_protocol::tlv::{
 };
 
 const ACCEPT_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_RETAINED_EXPORTS: usize = 16;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Serves piece exports to trusted peers using one native owner per connection.
@@ -100,7 +101,7 @@ impl RdmaServer {
                 let server = server.clone();
                 let stop = listener_stop.clone();
                 let runtime = runtime.clone();
-                match listener.accept_and_spawn(ACCEPT_INTERVAL, move |session| {
+                match listener.accept_and_spawn_receiving(ACCEPT_INTERVAL, move |session| {
                     server.serve(session, &runtime, &stop);
                 }) {
                     Ok(worker) => {
@@ -142,33 +143,50 @@ impl RdmaServer {
     }
 
     fn serve(&self, mut session: Session, runtime: &Handle, stop: &CancellationToken) {
+        let mut retained_exports = 0;
+        let mut retained_bytes = 0;
         while !stop.is_cancelled() {
             let frame = match session.receive_idle(IDLE_TIMEOUT, || stop.is_cancelled()) {
                 Ok(frame) => frame,
                 Err(
                     SessionError::Timeout(_) | SessionError::Cancelled | SessionError::Disconnected,
-                ) => break,
+                ) => return,
                 Err(err) => {
                     debug!(%err, "RDMA receive failed");
-                    break;
+                    return;
                 }
             };
-
             collect_upload_piece_started_metrics();
-            let result =
-                session.transaction(|session| self.serve_piece(session, runtime, stop, &frame));
+            let result = session.transaction(|session| {
+                self.serve_piece(
+                    session,
+                    runtime,
+                    stop,
+                    &frame,
+                    retained_exports,
+                    retained_bytes,
+                )
+            });
             match result {
-                Ok(Some(length)) => {
+                Ok(Some((length, retire))) => {
                     collect_upload_piece_finished_metrics();
-                    collect_upload_piece_traffic_metrics(length);
+                    retained_exports += 1;
+                    retained_bytes += length;
+                    if !retire {
+                        continue;
+                    }
                 }
                 Ok(None) => collect_upload_piece_failure_metrics(),
                 Err(err) => {
                     collect_upload_piece_failure_metrics();
                     debug!(%err, "RDMA upload failed");
-                    break;
+                    return;
                 }
             }
+            // Allow the peer to consume the final reply before we close.
+            // Additional control frames on a retiring endpoint are discarded.
+            let _ = session.receive_idle(self.timeout, || stop.is_cancelled());
+            return;
         }
     }
 
@@ -178,7 +196,9 @@ impl RdmaServer {
         runtime: &Handle,
         stop: &CancellationToken,
         frame: &[u8],
-    ) -> std::result::Result<Option<u64>, SessionError> {
+        retained_exports: usize,
+        retained_bytes: u64,
+    ) -> std::result::Result<Option<(u64, bool)>, SessionError> {
         let request = match rdma::decode_request(frame) {
             Ok(request) => request,
             Err(err) => {
@@ -223,9 +243,11 @@ impl RdmaServer {
             .finish(session.reserve_export(piece.length as usize))
         {
             Ok(buffer) => buffer,
-            Err(
-                err @ (SessionError::ResourceLimit { .. } | SessionError::MessageTooLarge { .. }),
-            ) => {
+            Err(SessionError::ResourceLimit { .. }) => {
+                session.send(&[rdma::BUSY])?;
+                return Ok(None);
+            }
+            Err(err @ SessionError::MessageTooLarge { .. }) => {
                 session.send(&rdma::encode_error(VortexError::new(
                     Code::Internal,
                     err.to_string(),
@@ -283,12 +305,16 @@ impl RdmaServer {
         if Stage::new("server_ready_to_release").finish(session.exchange(&ready))? != release {
             return Err(SessionError::Protocol("invalid RDMA release"));
         }
-        // SAFETY: deployment must restrict this listener to trusted peers.
-        // The client sends Release after matching Read completion and discards
-        // the address and key. The export ID only correlates the reply.
-        Stage::new("server_release").finish(unsafe { session.release_export(export.id) })?;
-        Stage::new("server_ack").finish(session.send(&release))?;
-        Ok(Some(piece.length))
+        // The peer has reported completion of the Read. Account for those
+        // bytes before sending the ACK, since the peer may receive it and
+        // disconnect before our local send completion is reported.
+        collect_upload_piece_traffic_metrics(piece.length);
+        // ACK confirms the control exchange only. Session teardown closes the
+        // endpoint before deregistering the export and releasing the budget.
+        let retire = retained_exports + 1 >= MAX_RETAINED_EXPORTS
+            || retained_bytes + piece.length >= rdma::MAX_TRANSFER_SIZE as u64;
+        Stage::new("server_ack").finish(session.send(&rdma::encode_ack(export.id, retire)))?;
+        Ok(Some((piece.length, retire)))
     }
 
     async fn open_piece(&self, request: &Request) -> Result<(Piece, RangeReader)> {

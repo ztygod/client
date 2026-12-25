@@ -77,7 +77,8 @@ storage:
   64 MiB inclusive. Otherwise it uses the configured TCP/QUIC path,
   including its existing host-address fallback. An RDMA transport or
   integrity failure can retry once at the same parent's advertised TCP
-  storage endpoint. Cancellation, local storage failures, and explicit peer
+  storage endpoint. Remote export budget pressure also permits one TCP retry.
+  Cancellation, local storage failures, and other peer
   application errors do not trigger that retry.
 - `require` reports RDMA unavailability or a transfer failure for that parent.
   Out-of-range lengths are rejected before opening an RDMA session.
@@ -89,16 +90,19 @@ network and validate the provider against the
 
 The session and registered-byte limits apply separately to uploads and downloads.
 The registered-byte budget includes control buffers and completed Read leases.
-Storage drops completed Read registrations before pooling a connection. The
-payload remains charged until Storage drops the last lease. Storage does not
-cache deregistered export allocations across connections.
+Storage can reuse a native endpoint while earlier exports remain
+registered. Connections rotate after a bounded number or volume of exports,
+and the endpoint closes before its exports are deregistered. Downloaded
+payload remains charged until Storage drops the last lease.
 Set a budget with room for payloads and control buffers before raising concurrency.
 
 Outgoing RDMA can be limited independently with `maxInFlightPieces` and
 `maxInFlightBytes`. Both default to zero, which leaves existing admission
 behavior in place. The piece cap cannot exceed `maxSessions`. The byte cap is
-an exact payload limit (maximum 4 GiB minus one byte). If either cap is set,
-the RDMA timeout covers admission, session checkout, I/O and release. A piece
+an exact payload limit (maximum 4 GiB minus one byte). The RDMA timeout covers admission, session checkout, connection setup, queue
+wait, I/O and release acknowledgement, including when both caps are zero.
+When a caller times out, the native owner retains its resources through
+cleanup. The TCP retry follows its own configured socket path. A piece
 larger than the byte cap fails immediately under the normal RDMA mode policy.
 The native registration budget still accounts for control buffers and data
 held by Storage after the transfer has left admission.
@@ -177,10 +181,9 @@ Try 1, 4096 and 4194304 bytes with different seeds.
 
 To exercise rotation, add `--registered-bytes 10485760` to the server command
 and `--requests 128` to the 4194304-byte client run. The default retains exports
-until connection close. For a separate trusted-peer early-release run, add
-`--release-exports` to the server command and record the registered bytes,
-regions and cached bytes printed after each request. Missing or mismatched
-releases retain exports until endpoint close.
+until connection close. Record registered bytes and region counts before and
+after rotation. The diagnostic exercises budget-driven rotation with retained
+exports. The daemon rotates endpoints with bounded, retained exports.
 
 ## Storage piece benchmark
 

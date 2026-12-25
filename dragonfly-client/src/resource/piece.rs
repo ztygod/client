@@ -1150,7 +1150,7 @@ impl Piece {
                     "local RDMA transport is unavailable".into()
                 } else {
                     format!(
-                        "parent {} did not advertise a usable RDMA v1 endpoint",
+                        "parent {} did not advertise a usable RDMA v2 endpoint",
                         piece.parent.id
                     )
                 })),
@@ -1182,7 +1182,9 @@ impl Piece {
         let mode = self.config.storage.rdma.mode;
         let content = match content {
             Ok(content) => content,
-            Err(err @ Error::Rdma(_)) if mode == RdmaMode::Prefer => {
+            Err(err @ (Error::Rdma(_) | Error::RdmaBusy | Error::RdmaProtocol(_)))
+                if mode == RdmaMode::Prefer =>
+            {
                 collect_rdma_download_piece_metrics("fallback_transfer");
                 debug!(parent = %piece.parent.id, %err, "RDMA transfer failed, retrying with TCP");
                 return self.download_socket_piece(piece, "tcp", true).await;
@@ -1538,6 +1540,12 @@ mod tests {
             ),
             (Err(Error::Rdma("Read timed out".into())), true, false),
             (Err(Error::RdmaCancelled), false, false),
+            (Err(Error::RdmaBusy), true, false),
+            (
+                Err(Error::RdmaProtocol("invalid acknowledgement".into())),
+                true,
+                false,
+            ),
             (
                 Err(Error::PieceNotFound("remote piece".into())),
                 false,
@@ -1613,7 +1621,10 @@ mod tests {
             if !should_retry {
                 assert!(matches!(
                     outcome,
-                    Err(Error::RdmaCancelled | Error::IO(_) | Error::PieceNotFound(_))
+                    Err(Error::RdmaCancelled
+                        | Error::IO(_)
+                        | Error::PieceNotFound(_)
+                        | Error::VortexProtocolStatus(..))
                 ));
                 assert_eq!(tcp.0.load(Ordering::Relaxed), 0);
                 assert!(!piece
@@ -1637,6 +1648,35 @@ mod tests {
             reader.read_to_end(&mut bytes).await.unwrap();
             assert_eq!(bytes, b"hello");
         }
+    }
+
+    #[tokio::test]
+    async fn require_never_falls_back_on_remote_rdma_capacity() {
+        let dir = tempdir().unwrap();
+        let mut config = Config::default();
+        config.storage.rdma.mode = RdmaMode::Require;
+        let mut piece = piece_with_config(dir.path(), config).await;
+        let tcp = Arc::new(TcpPiece::default());
+        piece.tcp_downloader = tcp.clone();
+        let parent = piece_collector::CollectedParent::default();
+        let request = ParentPiece {
+            kind: PieceKind::Regular,
+            is_prefetch: false,
+            id: "piece",
+            task_id: "task",
+            host_id: "host",
+            number: 0,
+            offset: 0,
+            length: 5,
+            parent: &parent,
+        };
+        assert!(matches!(
+            piece
+                .finish_rdma_attempt(&request, Err(Error::RdmaBusy))
+                .await,
+            Err(Error::RdmaBusy)
+        ));
+        assert_eq!(tcp.0.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

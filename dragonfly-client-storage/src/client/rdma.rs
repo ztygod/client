@@ -40,21 +40,34 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 const FAILED_PEERS_CAPACITY: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
-struct Connection {
-    worker: SessionWorker,
-    slot: OwnedSemaphorePermit,
-}
-
 struct IdleSession {
     addr: SocketAddr,
-    connection: Connection,
+    worker: SessionWorker,
     since: Instant,
 }
 
-struct Sessions {
-    idle: VecDeque<IdleSession>,
-    retry_at: LruCache<SocketAddr, Instant>,
+#[derive(Default)]
+struct IdleSessions(VecDeque<IdleSession>);
+
+impl IdleSessions {
+    fn expire(&mut self) {
+        while self
+            .0
+            .front()
+            .is_some_and(|s| s.since.elapsed() >= IDLE_TIMEOUT)
+        {
+            self.0.pop_front();
+        }
+    }
+
+    fn checkout(&mut self, addr: SocketAddr) -> Option<SessionWorker> {
+        self.expire();
+        let index = self.0.iter().rposition(|s| s.addr == addr)?;
+        self.0.remove(index).map(|s| s.worker)
+    }
 }
+
+type AdmissionPermit = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>);
 
 struct Admission {
     pieces: Arc<Semaphore>,
@@ -89,10 +102,7 @@ impl Admission {
         }))
     }
 
-    async fn acquire(
-        &self,
-        length: u64,
-    ) -> Result<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>)> {
+    async fn acquire(&self, length: u64) -> Result<AdmissionPermit> {
         if let Some((_, limit)) = self.bytes.as_ref() {
             if length > u64::from(*limit) {
                 return Err(Error::Rdma(format!(
@@ -128,14 +138,15 @@ fn native_outcome(error: &SessionError) -> RdmaOutcome {
     }
 }
 
-/// An RDMA client that reuses idle sessions across all peer piece downloads.
+/// An RDMA client with bounded native sessions and endpoint rotation.
 pub struct RdmaClient {
     config: Rdma,
     budget: ResourceBudget,
     admission: Option<Admission>,
     max_read_bytes: NonZeroUsize,
     slots: Arc<Semaphore>,
-    sessions: Arc<Mutex<Sessions>>,
+    idle: Arc<Mutex<IdleSessions>>,
+    retry_at: Mutex<LruCache<SocketAddr, Instant>>,
 }
 
 impl RdmaClient {
@@ -165,18 +176,15 @@ impl RdmaClient {
             return Err(Error::Rdma(reason.to_string()));
         }
 
-        let sessions = Arc::new(Mutex::new(Sessions {
-            idle: VecDeque::new(),
-            retry_at: LruCache::new(FAILED_PEERS_CAPACITY),
-        }));
-        let pool = Arc::downgrade(&sessions);
+        let idle = Arc::new(Mutex::new(IdleSessions::default()));
+        let pool = Arc::downgrade(&idle);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(IDLE_TIMEOUT / 2).await;
-                let Some(sessions) = pool.upgrade() else {
+                let Some(pool) = pool.upgrade() else {
                     break;
                 };
-                Self::expire_idle(&mut sessions.lock().await.idle);
+                pool.lock().await.expire();
             }
         });
         let slots = Arc::new(Semaphore::new(budget.limits().max_sessions));
@@ -186,7 +194,8 @@ impl RdmaClient {
             admission,
             max_read_bytes,
             slots,
-            sessions,
+            idle,
+            retry_at: Mutex::new(LruCache::new(FAILED_PEERS_CAPACITY)),
         })
     }
 
@@ -211,71 +220,48 @@ impl RdmaClient {
         ))
     }
 
-    fn expire_idle(idle: &mut VecDeque<IdleSession>) {
-        while idle
-            .front()
-            .is_some_and(|session| session.since.elapsed() >= IDLE_TIMEOUT)
-        {
-            idle.pop_front();
+    async fn connect(&self, addr: SocketAddr, deadline: Instant) -> Result<SessionWorker> {
+        if let Some(worker) = self.idle.lock().await.checkout(addr) {
+            return Ok(worker);
         }
-    }
-
-    async fn checkout(&self, addr: SocketAddr) -> Result<Connection> {
-        let acquire = Stage::new("session_pool_lock");
-        let mut sessions = acquire.finish(Ok::<_, Error>(self.sessions.lock().await))?;
-        Self::expire_idle(&mut sessions.idle);
-        if let Some(index) = sessions
-            .idle
-            .iter()
-            .rposition(|session| session.addr == addr)
-        {
-            tracing::debug!(target: "dragonfly_rdma_perf", reused = true);
-            return Ok(sessions
-                .idle
-                .remove(index)
-                .expect("idle session index came from the queue")
-                .connection);
-        }
-        if sessions
+        if self
             .retry_at
+            .lock()
+            .await
             .get(&addr)
-            .is_some_and(|retry_at| *retry_at > Instant::now())
+            .is_some_and(|retry| *retry > Instant::now())
         {
             return Err(Error::Rdma(format!(
                 "connection to {addr} is in retry backoff"
             )));
         }
-
-        // The pool slot covers checkout and eviction. The native permit
-        // stays with the session until provider cleanup succeeds.
         let slot = match self.slots.clone().try_acquire_owned() {
-            Ok(slot) => {
-                drop(sessions);
-                slot
-            }
+            Ok(slot) => slot,
             Err(_) => {
-                let IdleSession {
-                    connection: Connection { mut worker, slot },
-                    ..
-                } = sessions
-                    .idle
-                    .pop_front()
-                    .ok_or_else(|| Error::Rdma("all client sessions are in use".into()))?;
-                // Free the native session before reusing its admission slot.
-                drop(sessions);
-                worker
-                    .close()
+                // The evicted worker keeps its slot until native teardown.
+                let evicted = {
+                    let mut idle = self.idle.lock().await;
+                    if let Some(worker) = idle.checkout(addr) {
+                        return Ok(worker);
+                    }
+                    idle.0
+                        .pop_front()
+                        .ok_or_else(|| Error::Rdma("all client sessions are in use".into()))?
+                };
+                drop(evicted);
+                self.slots
+                    .clone()
+                    .acquire_owned()
                     .await
-                    .map_err(|err| Error::Rdma(err.to_string()))?;
-                slot
+                    .expect("session admission is never closed")
             }
         };
-
         let options = rdma::options(&self.config, addr);
-        let connect = Stage::new("session_connect");
+        let stage = Stage::new("session_connect");
         let started = Instant::now();
-        let result = connect
-            .finish(SessionWorker::connect_with_budget(options, 1, self.budget.clone()).await);
+        let result = stage.finish(
+            SessionWorker::connect_until(options, 1, self.budget.clone(), deadline, slot).await,
+        );
         observe_rdma_phase(
             RdmaPhase::Connect,
             result
@@ -285,13 +271,17 @@ impl RdmaClient {
             started.elapsed(),
         );
         match result {
-            Ok(worker) => Ok(Connection { worker, slot }),
+            Ok(worker) => Ok(worker),
             Err(err) => {
-                if !matches!(err, SessionError::ResourceLimit { .. }) {
-                    self.sessions
+                // Capacity and an exhausted caller budget do not establish that a
+                // peer is unavailable. Let subsequent requests try again.
+                if !matches!(
+                    err,
+                    SessionError::ResourceLimit { .. } | SessionError::Timeout(_)
+                ) {
+                    self.retry_at
                         .lock()
                         .await
-                        .retry_at
                         .put(addr, Instant::now() + RETRY_DELAY);
                 }
                 Err(Error::Rdma(err.to_string()))
@@ -310,71 +300,48 @@ impl RdmaClient {
         offset: u64,
         length: u64,
     ) -> Result<(PieceContentStream, u64, String)> {
-        let deadline = self
-            .admission
-            .as_ref()
-            .map(|_| Instant::now() + self.config.timeout);
-        let permits = match (&self.admission, deadline) {
-            (Some(admission), Some(deadline)) => {
-                let stage = Stage::new("admission_wait");
-                let started = Instant::now();
-                let result =
-                    tokio::time::timeout_at(deadline.into(), admission.acquire(length)).await;
-                let outcome = match result {
-                    Err(_) => RdmaOutcome::Timeout,
-                    Ok(Err(_)) => RdmaOutcome::Failure,
-                    Ok(Ok(_)) => RdmaOutcome::Success,
-                };
-                observe_rdma_phase(RdmaPhase::Admission, outcome, started.elapsed());
-                Some(Arc::new(
-                    stage.finish(
-                        result
-                            .map_err(|_| Error::Rdma("RDMA admission timed out".into()))
-                            .and_then(|result| result),
-                    )?,
-                ))
-            }
-            _ => None,
+        let deadline = Instant::now() + self.config.timeout;
+        let permits = if let Some(admission) = &self.admission {
+            let stage = Stage::new("admission_wait");
+            let started = Instant::now();
+            let result = tokio::time::timeout_at(deadline.into(), admission.acquire(length)).await;
+            let outcome = match result {
+                Err(_) => RdmaOutcome::Timeout,
+                Ok(Err(_)) => RdmaOutcome::Failure,
+                Ok(Ok(_)) => RdmaOutcome::Success,
+            };
+            observe_rdma_phase(RdmaPhase::Admission, outcome, started.elapsed());
+            Some(
+                stage.finish(
+                    result
+                        .map_err(|_| Error::Rdma("RDMA admission timed out".into()))
+                        .and_then(|result| result),
+                )?,
+            )
+        } else {
+            None
         };
-        let checkout = Stage::new("session_checkout");
+        let stage = Stage::new("session_checkout");
         let started = Instant::now();
-        let (connection, outcome) = match deadline {
-            Some(deadline) => {
-                match tokio::time::timeout_at(deadline.into(), self.checkout(addr)).await {
-                    Ok(result) => {
-                        let outcome = if result.is_ok() {
-                            RdmaOutcome::Success
-                        } else {
-                            RdmaOutcome::Failure
-                        };
-                        (result, outcome)
-                    }
-                    Err(_) => (
-                        Err(Error::Rdma("RDMA session checkout timed out".into())),
-                        RdmaOutcome::Timeout,
-                    ),
-                }
-            }
-            None => {
-                let result = self.checkout(addr).await;
-                let outcome = if result.is_ok() {
-                    RdmaOutcome::Success
-                } else {
-                    RdmaOutcome::Failure
-                };
-                (result, outcome)
-            }
+        let result = tokio::time::timeout_at(deadline.into(), self.connect(addr, deadline)).await;
+        let outcome = match result {
+            Err(_) => RdmaOutcome::Timeout,
+            Ok(Err(_)) => RdmaOutcome::Failure,
+            Ok(Ok(_)) => RdmaOutcome::Success,
         };
         observe_rdma_phase(RdmaPhase::Checkout, outcome, started.elapsed());
-        let mut connection = checkout.finish(connection)?;
+        let mut worker = stage.finish(
+            result
+                .map_err(|_| Error::Rdma("RDMA session checkout timed out".into()))
+                .and_then(|result| result),
+        )?;
         rdma::record_usage(&self.budget);
         let request = rdma::encode_request(kind, task_id, number);
-        // If the async caller is cancelled, the native owner still holds admission
-        // until the transfer returns. The caller keeps its share through pool return.
-        let worker_permits = permits.clone();
         let max_read_bytes = self.max_read_bytes;
         let transfer = move |session: &mut dragonfly_client_rdma::Session| {
-            let _permits = worker_permits;
+            // A timed-out async waiter leaves the request's permits with the
+            // native operation until it stops using the provider resources.
+            let _permits = permits;
             let (metadata, export) = match rdma::decode_response(
                 &Stage::new("request_ready").finish(session.exchange(&request))?,
                 kind,
@@ -398,22 +365,17 @@ impl RdmaClient {
             let data = Stage::new("read_total")
                 .finish(session.read_lease_segmented(export.region, max_read_bytes))?;
             observe_rdma_read_operations(length.div_ceil(max_read_bytes.get() as u64));
-            // Release promises that the matching Read completed and that
-            // no further operation will use this export.
+            // Release ends the application exchange. It does not revoke access.
             let release = rdma::encode_release(export.id);
-            if Stage::new("release_ack").finish(session.exchange(&release))? != release {
-                return Err(SessionError::Protocol(
-                    "invalid RDMA release acknowledgement",
-                ));
+            let ack = Stage::new("release_ack").finish(session.exchange(&release))?;
+            let retire = rdma::decode_ack(&ack, export.id)?;
+            if !retire {
+                session.clear_read_pool()?;
             }
-            Stage::new("read_pool_clear").finish(session.clear_read_pool())?;
-            Ok(Ok((data, metadata.digest)))
+            Ok(Ok((data, metadata.digest, retire)))
         };
         let started = Instant::now();
-        let reply = match deadline {
-            Some(deadline) => connection.worker.execute_until(deadline, transfer).await,
-            None => connection.worker.execute(transfer).await,
-        };
+        let reply = worker.execute_until(deadline, transfer).await;
         let outcome = match &reply {
             Ok(Ok(_)) => RdmaOutcome::Success,
             Ok(Err(_)) => RdmaOutcome::Failure,
@@ -423,17 +385,27 @@ impl RdmaClient {
         rdma::record_usage(&self.budget);
         let reply = reply.map_err(|err| match err {
             SessionError::Cancelled => Error::RdmaCancelled,
+            SessionError::Protocol(message) => Error::RdmaProtocol(message.into()),
             _ => Error::Rdma(err.to_string()),
         })?;
 
-        // A native error bypasses the idle pool. A Vortex status can reuse the session.
-        self.sessions.lock().await.idle.push_back(IdleSession {
-            addr,
-            connection,
-            since: Instant::now(),
-        });
-        let (data, digest) =
-            reply.map_err(|err| Error::VortexProtocolStatus(err.code, err.message))?;
+        let (data, digest, retire) = reply.map_err(|err| match err {
+            rdma::ResponseError::Busy => Error::RdmaBusy,
+            rdma::ResponseError::Application(err) => {
+                Error::VortexProtocolStatus(err.code, err.message)
+            }
+        })?;
+        if !retire {
+            // The piece deadline also covers obtaining the pool lock. Dropping
+            // a busy or late endpoint is safe and never delays completed bytes.
+            if let Ok(mut idle) = self.idle.try_lock() {
+                idle.0.push_back(IdleSession {
+                    addr,
+                    worker,
+                    since: Instant::now(),
+                });
+            }
+        }
         let stream = stream::iter([Ok(Bytes::from_owner(data))]).boxed();
         Ok((stream, offset, digest))
     }

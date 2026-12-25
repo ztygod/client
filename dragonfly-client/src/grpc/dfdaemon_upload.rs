@@ -85,8 +85,8 @@ use url::Url;
 use super::interceptor::{ExtractTracingInterceptor, InjectTracingInterceptor};
 use super::middleware::rate_limit;
 
-/// Initial metadata on piece sync streams carrying a live Vortex RDMA v1 endpoint.
-pub const RDMA_V1_ADDRESS: &str = "dragonfly-rdma-v1-address";
+/// Initial metadata on piece sync streams carrying a live Vortex RDMA v2 endpoint.
+pub const RDMA_V2_ADDRESS: &str = "dragonfly-rdma-v2-address";
 
 /// The interval for re-checking the interested pieces when none of them is in-flight,
 /// since a piece whose download has not started has no notifier to subscribe to.
@@ -271,7 +271,7 @@ impl DfdaemonUploadServerHandler {
                 .to_string()
                 .parse()
                 .expect("socket addresses are valid gRPC metadata");
-            response.metadata_mut().insert(RDMA_V1_ADDRESS, value);
+            response.metadata_mut().insert(RDMA_V2_ADDRESS, value);
         }
         response
     }

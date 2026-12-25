@@ -169,7 +169,7 @@ impl ResourceBudget {
         data.resize(length, 0);
         Ok(data.into_boxed_slice())
     }
-    #[cfg_attr(not(all(target_os = "linux", feature = "rdma")), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn cache_export_buffer(&self, data: Box<[u8]>) {
         let mut cache = self.0.cache.lock().unwrap_or_else(|e| e.into_inner());
         let limits = self.limits();

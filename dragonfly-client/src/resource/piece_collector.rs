@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-use crate::grpc::dfdaemon_upload::{DfdaemonUploadClient, RDMA_V1_ADDRESS};
+use crate::grpc::dfdaemon_upload::{DfdaemonUploadClient, RDMA_V2_ADDRESS};
 use dashmap::DashMap;
 use dragonfly_api::common::v2::Host;
 use dragonfly_api::dfdaemon::v2::{
@@ -66,7 +66,7 @@ fn send_piece_after_timeout(
 fn rdma_address<T>(response: &tonic::Response<T>) -> Option<SocketAddr> {
     let addr: SocketAddr = response
         .metadata()
-        .get(RDMA_V1_ADDRESS)?
+        .get(RDMA_V2_ADDRESS)?
         .to_str()
         .ok()?
         .parse()
@@ -92,7 +92,7 @@ pub struct CollectedParent {
     // QUIC port is used to indicate the quic server port of the peer.
     pub download_quic_port: Option<i32>,
 
-    /// The peer's advertised Vortex RDMA v1 storage endpoint.
+    /// The peer's advertised Vortex RDMA v2 storage endpoint.
     pub download_rdma_addr: Option<SocketAddr>,
 }
 
@@ -1168,16 +1168,16 @@ mod tests {
     fn rdma_address_accepts_only_a_usable_endpoint_at_the_supported_version() {
         assert_eq!(rdma_address(&tonic::Response::new(())), None);
         let cases = [
-            ("dragonfly-rdma-v2-address", "192.0.2.1:65007", None),
-            (RDMA_V1_ADDRESS, "192.0.2.1:65007", Some("192.0.2.1:65007")),
+            ("dragonfly-rdma-v1-address", "192.0.2.1:65007", None),
+            (RDMA_V2_ADDRESS, "192.0.2.1:65007", Some("192.0.2.1:65007")),
             (
-                RDMA_V1_ADDRESS,
+                RDMA_V2_ADDRESS,
                 "[2001:db8::1]:65007",
                 Some("[2001:db8::1]:65007"),
             ),
-            (RDMA_V1_ADDRESS, "0.0.0.0:65007", None),
-            (RDMA_V1_ADDRESS, "192.0.2.1:0", None),
-            (RDMA_V1_ADDRESS, "not-an-address", None),
+            (RDMA_V2_ADDRESS, "0.0.0.0:65007", None),
+            (RDMA_V2_ADDRESS, "192.0.2.1:0", None),
+            (RDMA_V2_ADDRESS, "not-an-address", None),
         ];
         for (key, value, expected) in cases {
             let mut response = tonic::Response::new(());

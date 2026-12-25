@@ -102,12 +102,14 @@ impl<T> Exports<T> {
         self.issued = id.generation;
         Ok(id)
     }
+    #[cfg(test)]
     pub(crate) fn get_mut(&mut self, id: ExportId) -> Result<Option<&mut T>, SessionError> {
         if id.session != self.session || id.generation == 0 || id.generation > self.issued {
             return Err(SessionError::Protocol("unknown export identity"));
         }
         Ok(self.live.get_mut(&id.generation))
     }
+    #[cfg(test)]
     pub(crate) fn remove(&mut self, id: ExportId) {
         self.live.remove(&id.generation);
     }

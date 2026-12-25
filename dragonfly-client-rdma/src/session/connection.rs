@@ -19,7 +19,9 @@ use super::progress::Progress;
 use super::read::ReadWindow;
 #[path = "reads.rs"]
 mod reads;
-use super::{ExportBuffer, ExportId, ExportedRegion, RemoteRegion, SessionOptions};
+#[cfg(test)]
+use super::ExportId;
+use super::{ExportBuffer, ExportedRegion, RemoteRegion, SessionOptions};
 use crate::error::check;
 use crate::ffi::{query_session as query, raw::*, SelectedInfo};
 use crate::resource::completion::operation::{Context, Kind, PendingOperation};
@@ -58,6 +60,7 @@ type ControlBuffer = (RegisteredBuffer, usize);
 struct Resources {
     ep: Endpoint,
     pending: [Option<PendingOperation>; 2],
+    initial_receive_posted: bool,
     exports: Exports<RegisteredBuffer>,
     send_buffer: Option<RegisteredBuffer>,
     receive_buffer: Option<RegisteredBuffer>,
@@ -104,9 +107,29 @@ impl Session {
         options: &SessionOptions,
         budget: ResourceBudget,
     ) -> Result<Self, SessionError> {
-        let deadline = Instant::now() + options.timeout;
+        Self::connect_native_until(options, budget, Instant::now() + options.timeout)
+    }
+    pub(crate) fn connect_until(
+        options: &SessionOptions,
+        budget: ResourceBudget,
+        deadline: Instant,
+    ) -> Result<Self, SessionError> {
+        options.validate()?;
+        Self::connect_native_until(options, budget, deadline)
+    }
+    pub(crate) fn connect_native_until(
+        options: &SessionOptions,
+        budget: ResourceBudget,
+        deadline: Instant,
+    ) -> Result<Self, SessionError> {
+        if Instant::now() >= deadline {
+            return Err(SessionError::Timeout("connect"));
+        }
         let permit = budget.session()?;
         let info = query(options, false)?;
+        if Instant::now() >= deadline {
+            return Err(SessionError::Timeout("connect query"));
+        }
         // SAFETY: info retains the native destination through fi_connect.
         let address = unsafe { d7y_rdma_session_dest(info.as_ptr()) };
         if address.is_null() {
@@ -114,6 +137,9 @@ impl Session {
         }
         let fabric = crate::resource::fabric::fabric_from_info(info.duplicate()?)?;
         let mut session = Self::build(fabric, &info, options.timeout, budget, permit, &mut false)?;
+        if Instant::now() >= deadline {
+            return Err(SessionError::Timeout("connect setup"));
+        }
         check("fi_connect", unsafe {
             d7y_rdma_ep_connect(session.resources()?.ep.handle.as_ptr()?, address)
         })?;
@@ -152,6 +178,7 @@ impl Session {
             inner: Some(Box::new(Resources {
                 ep,
                 pending: [None, None],
+                initial_receive_posted: false,
                 exports: Exports::new()?,
                 send_buffer: None,
                 receive_buffer: None,
@@ -195,6 +222,29 @@ impl Session {
         let error = self.invalid_state("access resources");
         self.inner.as_deref_mut().ok_or(error)
     }
+    /// Post the first request receive while the endpoint is enabled but
+    /// before the peer can send its first request.
+    pub(super) fn post_initial_receive(&mut self, deadline: Instant) -> Result<(), SessionError> {
+        let (buffer, length) = self.receive_control_buffer()?;
+        let r = self.resources_mut()?;
+        r.pending[CONTROL_RX] = Some(PendingOperation {
+            buffer,
+            context: Context::new()?,
+            kind: Kind::Receive,
+        });
+        let mut progress = Progress::default();
+        loop {
+            if Instant::now() >= deadline {
+                return Err(SessionError::Timeout("initial receive"));
+            }
+            if Self::post_control(r, CONTROL_RX, length)? {
+                r.initial_receive_posted = true;
+                return Ok(());
+            }
+            progress.wait(deadline, "initial receive")?;
+        }
+    }
+
     pub(super) fn accept_connection(&mut self, deadline: Instant) -> Result<(), SessionError> {
         if Instant::now() >= deadline {
             return Err(SessionError::Timeout("accept"));
@@ -350,8 +400,12 @@ impl Session {
     }
 
     fn receive_with_progress(&mut self, progress: Progress<'_>) -> Result<Vec<u8>, SessionError> {
-        let receive = self.receive_control_buffer()?;
-        let [received, _] = self.transfer(Some(receive), None, progress)?;
+        let receive = if self.resources()?.initial_receive_posted {
+            None
+        } else {
+            Some(self.receive_control_buffer()?)
+        };
+        let [received, _] = self.transfer(receive, None, progress)?;
         self.finish_receive(received)
     }
 
@@ -456,7 +510,8 @@ impl Session {
     /// only under a trusted peer protocol. Validate provider key revocation and
     /// reuse behavior before using early release. Otherwise retain the export
     /// until endpoint close.
-    pub unsafe fn release_export(&mut self, id: ExportId) -> Result<bool, SessionError> {
+    #[cfg(test)]
+    unsafe fn release_export(&mut self, id: ExportId) -> Result<bool, SessionError> {
         if !matches!(self.state, State::Connected | State::Failed) {
             return Err(self.invalid_state("release export"));
         }
@@ -495,6 +550,30 @@ impl Session {
             .ok_or(SessionError::Protocol("MR key exhausted"))?;
         RegisteredBuffer::register(&r.domain, data, key, remote, &r.budget)
     }
+    fn post_control(r: &mut Resources, slot: usize, length: usize) -> Result<bool, SessionError> {
+        let operation = r.pending[slot]
+            .as_mut()
+            .ok_or(SessionError::Protocol("missing pending control operation"))?;
+        let ep = r.ep.handle.as_ptr()?;
+        let data = operation.buffer.pointer()?;
+        let desc = operation.buffer.descriptor()?;
+        let context = operation.context.pointer();
+        // SAFETY: the pending slot owns the buffer, live MR and context
+        // from before submission until completion or endpoint close.
+        let code = unsafe {
+            if slot == CONTROL_RX {
+                d7y_rdma_post_recv(ep, data, length, desc, context)
+            } else {
+                d7y_rdma_post_send(ep, data, length, desc, context)
+            }
+        };
+        if unsafe { d7y_rdma_is_again(code) } != 0 {
+            return Ok(false);
+        }
+        check("post control transfer", code)?;
+        Ok(true)
+    }
+
     fn transfer(
         &mut self,
         receive: Option<ControlBuffer>,
@@ -506,15 +585,19 @@ impl Session {
             state: "missing deadline",
         })?;
         let r = self.resources_mut()?;
-        if r.pending.iter().any(Option::is_some) {
+        let initial_receive = r.initial_receive_posted && receive.is_none() && send.is_none();
+        if r.pending[CONTROL_RX].is_some() != initial_receive || r.pending[CONTROL_TX].is_some() {
             return Err(SessionError::InvalidState {
                 operation: "transfer",
                 state: "operation pending",
             });
         }
-
+        r.initial_receive_posted = false;
         let mut lengths = [0; 2];
-        let mut posted = [false; 2];
+        if initial_receive {
+            lengths[CONTROL_RX] = r.budget.limits().max_message_size;
+        }
+        let mut posted = [initial_receive, false];
         let mut completed = [None, None];
         for (slot, buffer) in [receive, send].into_iter().enumerate() {
             if let Some((buffer, length)) = buffer {
@@ -538,26 +621,12 @@ impl Session {
             // If posting the receive is backpressured, don't send the request
             // until its reply buffer is in place. Drive both queues meanwhile.
             for slot in [CONTROL_RX, CONTROL_TX] {
-                let Some(operation) = r.pending[slot].as_mut().filter(|_| !posted[slot]) else {
+                if r.pending[slot].is_none() || posted[slot] {
                     continue;
-                };
-                let ep = r.ep.handle.as_ptr()?;
-                let data = operation.buffer.pointer()?;
-                let desc = operation.buffer.descriptor()?;
-                let context = operation.context.pointer();
-                // SAFETY: the pending slot owns the buffer, live MR and context
-                // from before submission until completion or endpoint close.
-                let code = unsafe {
-                    if slot == CONTROL_RX {
-                        d7y_rdma_post_recv(ep, data, lengths[slot], desc, context)
-                    } else {
-                        d7y_rdma_post_send(ep, data, lengths[slot], desc, context)
-                    }
-                };
-                if unsafe { d7y_rdma_is_again(code) } != 0 {
+                }
+                if !Self::post_control(r, slot, lengths[slot])? {
                     break;
                 }
-                check("post control transfer", code)?;
                 posted[slot] = true;
             }
             for (slot, cq) in [(CONTROL_RX, &r.rx), (CONTROL_TX, &r.tx)] {

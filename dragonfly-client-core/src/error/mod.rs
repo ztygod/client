@@ -34,6 +34,14 @@ pub enum DFError {
     #[error("RDMA: {0}")]
     Rdma(String),
 
+    /// A peer temporarily lacks RDMA export capacity.
+    #[error("peer RDMA resources temporarily exhausted")]
+    RdmaBusy,
+
+    /// An incompatible or invalid RDMA control exchange.
+    #[error("RDMA protocol: {0}")]
+    RdmaProtocol(String),
+
     /// A cancelled RDMA operation must not trigger a socket retry.
     #[error("RDMA operation cancelled")]
     RdmaCancelled,

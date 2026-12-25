@@ -41,11 +41,7 @@ enum ClientStep {
     Rotate,
 }
 
-fn serve(
-    session: &mut Session,
-    release_exports: bool,
-    can_rotate: bool,
-) -> Result<ServerStep, SessionError> {
+fn serve(session: &mut Session, can_rotate: bool) -> Result<ServerStep, SessionError> {
     session.transaction(|session| {
         let request = Message::decode(&session.receive()?)?;
         if request == Message::Done {
@@ -86,13 +82,6 @@ fn serve(
         };
         if Message::decode(&session.receive()?)? != expected {
             return Err(SessionError::Protocol("release does not match export"));
-        }
-        if release_exports {
-            // SAFETY: the trusted diagnostic client waits for Read completion
-            // before RELEASE and discards the address and key.
-            unsafe {
-                session.release_export(export.id)?;
-            }
         }
         session.send(
             &Message::Released {
@@ -167,10 +156,10 @@ fn read_verify(
     })
 }
 
-fn server(options: &SessionOptions, release_exports: bool) -> Result<Report, SessionError> {
+fn server(options: &SessionOptions) -> Result<Report, SessionError> {
     let mut listener = Listener::bind(options)?;
     println!(
-        "LISTENING {}:{} provider=verbs domain={} release_exports={release_exports}",
+        "LISTENING {}:{} provider=verbs domain={}",
         options.node,
         options.port,
         options.domain.as_deref().unwrap_or("auto")
@@ -181,12 +170,12 @@ fn server(options: &SessionOptions, release_exports: bool) -> Result<Report, Ses
             let mut session = listener.accept()?;
             let mut retained = false;
             let connection: Result<bool, SessionError> = (|| loop {
-                match serve(&mut session, release_exports, retained)? {
+                match serve(&mut session, retained)? {
                     ServerStep::Verified(bytes, digest) => {
                         report.requests += 1;
                         report.bytes += bytes as u64;
                         report.checksum = digest;
-                        retained |= !release_exports;
+                        retained = true;
                         let usage = session.resource_usage()?;
                         println!("REQUEST_VERIFIED request={} registered_bytes={} registered_regions={} cached_export_bytes={}",
                             report.requests, usage.registered_bytes, usage.registered_regions, usage.cached_export_bytes);
@@ -282,7 +271,6 @@ fn run() -> Result<(), Box<dyn Error>> {
 \
                   Default: retain exports and rotate before budget exhaustion.
 \
-                  --release-exports: trusted-peer early release with a bounded deregistered allocation cache.
 \
                   Requires Linux, --features rdma, and working verbs interfaces on both hosts.");
         return Ok(());
@@ -292,15 +280,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     let mut options = SessionOptions::new("", 7471);
     let (mut size, mut seed, mut requests) = (4 * 1024 * 1024, 42u64, 1usize);
-    let mut release_exports = false;
     let mut seen = std::collections::HashSet::new();
     while let Some(arg) = args.next() {
         if !seen.insert(arg.clone()) {
             return Err(format!("duplicate option: {arg}").into());
-        }
-        if arg == "--release-exports" && role == "server" {
-            release_exports = true;
-            continue;
         }
         let value = args
             .next()
@@ -326,7 +309,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Err("size must be in 1..=67108864; requests must be in 1..=1000000".into());
     }
     let report = if role == "server" {
-        server(&options, release_exports)?
+        server(&options)?
     } else {
         client(&options, size, seed, requests)?
     };

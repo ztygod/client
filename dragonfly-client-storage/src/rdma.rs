@@ -49,6 +49,7 @@ pub(crate) struct Request {
 
 const READY: u8 = 1;
 const FAILED: u8 = 0;
+pub(crate) const BUSY: u8 = 2;
 const RELEASE_SIZE: usize = 2 * size_of::<u64>();
 const REGION_SIZE: usize = RELEASE_SIZE + 2 * size_of::<u64>();
 
@@ -143,12 +144,19 @@ pub(crate) fn encode_ready(
     frame
 }
 
-pub(crate) type Response = Result<(PieceMetadata, ExportedRegion), Error>;
+#[derive(Debug, PartialEq)]
+pub(crate) enum ResponseError {
+    Busy,
+    Application(Error),
+}
+
+pub(crate) type Response = Result<(PieceMetadata, ExportedRegion), ResponseError>;
 
 pub(crate) fn decode_response(frame: &[u8], kind: PieceKind) -> Result<Response, SessionError> {
     match frame.split_first() {
+        Some((&BUSY, [])) => Ok(Err(ResponseError::Busy)),
         Some((&FAILED, packet)) => match decode_packet(packet)? {
-            Vortex::Error(_, error) => Ok(Err(error)),
+            Vortex::Error(_, error) => Ok(Err(ResponseError::Application(error))),
             _ => Err(SessionError::Protocol("expected a Vortex error")),
         },
         Some((&READY, body)) => {
@@ -195,6 +203,22 @@ pub(crate) fn encode_release(id: ExportId) -> [u8; RELEASE_SIZE] {
     target.put_u64(id.session);
     target.put_u64(id.generation);
     bytes
+}
+
+pub(crate) fn encode_ack(id: ExportId, retire: bool) -> [u8; RELEASE_SIZE + 1] {
+    let mut ack = [0; RELEASE_SIZE + 1];
+    ack[..RELEASE_SIZE].copy_from_slice(&encode_release(id));
+    ack[RELEASE_SIZE] = u8::from(retire);
+    ack
+}
+
+pub(crate) fn decode_ack(frame: &[u8], id: ExportId) -> Result<bool, SessionError> {
+    match frame.split_last() {
+        Some((retire @ (0 | 1), release)) if release == encode_release(id) => Ok(*retire == 1),
+        _ => Err(SessionError::Protocol(
+            "invalid RDMA release acknowledgement",
+        )),
+    }
 }
 
 fn decode_packet(frame: &[u8]) -> Result<Vortex, SessionError> {
@@ -265,6 +289,45 @@ mod tests {
     }
 
     #[test]
+    fn acknowledgement_validates_export_and_retirement_flag() {
+        let id = ExportId {
+            session: 3,
+            generation: 8,
+        };
+        assert!(!decode_ack(&encode_ack(id, false), id).unwrap());
+        assert!(decode_ack(&encode_ack(id, true), id).unwrap());
+        assert!(decode_ack(&encode_release(id), id).is_err());
+        assert!(decode_ack(
+            &encode_ack(
+                ExportId {
+                    generation: 7,
+                    ..id
+                },
+                false
+            ),
+            id
+        )
+        .is_err());
+        let mut invalid = encode_ack(id, false);
+        invalid[RELEASE_SIZE] = BUSY;
+        assert!(decode_ack(&invalid, id).is_err());
+    }
+
+    #[test]
+    fn resource_pressure_has_its_own_frame() {
+        assert_eq!(
+            decode_response(&[BUSY], PieceKind::Regular).unwrap(),
+            Err(ResponseError::Busy)
+        );
+        assert!(decode_response(&[BUSY, 0], PieceKind::Regular).is_err());
+        let application = Error::new(Code::Internal, "file read failed".into());
+        assert_eq!(
+            decode_response(&encode_error(application.clone()), PieceKind::Regular).unwrap(),
+            Err(ResponseError::Application(application)),
+        );
+    }
+
+    #[test]
     fn wire_rejects_invalid_task_ids_and_preserves_remote_errors() {
         let frame = encode_request(PieceKind::Regular, &"/".repeat(64), 0);
         assert!(decode_request(&frame).is_err());
@@ -272,7 +335,7 @@ mod tests {
         let error = Error::new(Code::NotFound, "piece unavailable".into());
         assert_eq!(
             decode_response(&encode_error(error.clone()), PieceKind::Regular).unwrap(),
-            Err(error)
+            Err(ResponseError::Application(error))
         );
     }
 }
