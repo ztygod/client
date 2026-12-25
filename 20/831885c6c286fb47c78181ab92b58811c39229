@@ -1,0 +1,45 @@
+docs/rdma-community-review.md
+  s_b22cf0c16a213c::t_f977efa0946d55 48-49
+  s_b22cf0c16a213c::t_d78be2d72fe959 1-47,50-64
+dragonfly-client-storage/examples/benchmark_peer_pieces.rs
+  s_b22cf0c16a213c::t_db4302a9b05ad7 81-91,431-545,567-580
+dragonfly-client-rdma/src/session/tests.rs
+  s_b22cf0c16a213c::t_184745832a6ad4 536,564-566,597
+  s_b22cf0c16a213c::t_db4302a9b05ad7 1041
+  s_b22cf0c16a213c::t_1168f9cb5f2bda 866-875,910-912,915,920,932-1040,1042-1056
+docs/rdma-performance-phase3-2026-12-24.md
+  s_b22cf0c16a213c::t_f977efa0946d55 49-78
+  s_b22cf0c16a213c::t_e2f55fb699b1ab 1-17,29-48
+  s_b22cf0c16a213c::t_6c7df21fcca4d0 79-99
+  s_b22cf0c16a213c::t_2dea0bbf41a7fa 18-28
+dragonfly-client-storage/src/client/rdma.rs
+  s_b22cf0c16a213c::t_90353ccaa5b6a7 212,447-468
+  s_b22cf0c16a213c::t_db4302a9b05ad7 67-69,123-130,151,155,197-211,282,338,421
+  s_b22cf0c16a213c::t_aef29d7e486bb1 22-24,213,276-281,283-287,317,319-335,337,339-365,368-369,374,400,412,417-420,422
+dragonfly-client-rdma/README.md
+  s_b22cf0c16a213c::t_90353ccaa5b6a7 112-136
+dragonfly-client-rdma/src/session/reads.rs
+  s_b22cf0c16a213c::t_1168f9cb5f2bda 35,90-98,123-135,215,364-367
+dragonfly-client-rdma/src/session/connection.rs
+  s_b22cf0c16a213c::t_1168f9cb5f2bda 87-88,175-176
+dragonfly-client-metric/src/lib.rs
+  s_b22cf0c16a213c::t_e190bab535e514 18-21
+dragonfly-client-metric/src/rdma.rs
+  s_b22cf0c16a213c::t_9de91abba6ae87 22,25-93,134-135
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "20831885c6c286fb47c78181ab92b58811c39229",
+  "prompts": {},
+  "sessions": {
+    "s_b22cf0c16a213c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a72f-154f-7c31-b7f6-5d5a93a19f25",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "ztygod <2739022972@qq.com>"
+    }
+  }
+}
