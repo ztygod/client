@@ -78,6 +78,17 @@ enum Command {
         #[arg(long, value_enum, default_value = "both")]
         protocol: Protocol,
     },
+    /// Exercise a single RDMA client with concurrent tasks and mixed piece sizes.
+    Soak {
+        #[command(flatten)]
+        workload: Workload,
+        #[command(flatten)]
+        endpoints: Endpoints,
+        #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..))]
+        concurrency: u32,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        seconds: u64,
+    },
 }
 
 #[derive(Args)]
@@ -417,6 +428,121 @@ async fn download_and_write(
     Ok(())
 }
 
+async fn soak(
+    workload: Workload,
+    endpoints: Endpoints,
+    concurrency: u32,
+    duration: Duration,
+) -> Result<()> {
+    validate(&workload)?;
+    if workload.sizes.is_empty() {
+        return Err(Error::InvalidParameter);
+    }
+    let addr = endpoints.rdma_addr.ok_or(Error::InvalidParameter)?;
+    let rdma = RdmaClient::new(&endpoints.rdma_config()).await?;
+    let client = Client::Rdma(rdma, addr);
+    let Client::Rdma(rdma, _) = &client else {
+        unreachable!()
+    };
+    let budget = rdma.resource_budget();
+    let config = Arc::new(Config::default());
+    let tasks: Vec<_> = workload
+        .sizes
+        .iter()
+        .map(|size| {
+            let length = size.as_u64();
+            let digest = Digest::new(
+                Algorithm::Crc32,
+                crc32fast::hash(&fixture(length)).to_string(),
+            );
+            (task_id(length), length, digest.to_string())
+        })
+        .collect();
+
+    let started = Instant::now();
+    let expires = started + duration;
+    let mut batch = 0;
+    let mut failures = 0;
+    let mut sample = tokio::time::interval(Duration::from_secs(3));
+    let timestamp_ms = || {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    };
+    println!(
+        "soak_start pid={} ts_ms={} seconds={}",
+        std::process::id(),
+        timestamp_ms(),
+        duration.as_secs()
+    );
+    while Instant::now() < expires {
+        batch += 1;
+        let dir = tempdir_in(&workload.work_dir)?;
+        let storage = Storage::new(config.clone(), dir.path(), dir.path().into()).await?;
+        for (task, length, _) in &tasks {
+            storage
+                .download_task_started(task, *length, u64::from(workload.pieces) * length, None)
+                .await?;
+        }
+
+        let requests =
+            (0..workload.pieces).flat_map(|number| tasks.iter().map(move |task| (number, task)));
+        let mut pending = stream::iter(requests)
+            .map(|(number, (task, length, digest))| {
+                let client = &client;
+                let storage = &storage;
+                let timeout = config.storage.write_piece_timeout;
+                async move {
+                    let begin = Instant::now();
+                    let result =
+                        download_and_write(client, storage, task, digest, number, *length, timeout)
+                            .await;
+                    (number, *length, begin.elapsed(), result)
+                }
+            })
+            .buffer_unordered(concurrency as usize);
+
+        loop {
+            tokio::select! {
+                _ = sample.tick() => {
+                    let usage = budget.usage();
+                    let (pieces, bytes) = rdma.admission_usage().unwrap_or_default();
+                    println!("usage ts_ms={} sessions={} regions={} bytes={} admitted_pieces={pieces} admitted_bytes={bytes:?} cleanup_failures={}",
+                        timestamp_ms(), usage.sessions, usage.registered_regions, usage.registered_bytes, usage.cleanup_failures);
+                }
+                sample = pending.next() => {
+                    let Some((number, length, elapsed, result)) = sample else { break; };
+                    failures += u64::from(result.is_err());
+                    println!("piece_sample ts_ms={} batch={batch} bytes={length} piece={number} elapsed_us={} status={} error={:?}",
+                        timestamp_ms(), elapsed.as_micros(), if result.is_ok() { "ok" } else { "error" },
+                        result.err().map(|error| error.to_string()));
+                }
+            }
+        }
+    }
+    println!(
+        "soak_end ts_ms={} elapsed_ms={} batches={batch} failures={failures}",
+        timestamp_ms(),
+        started.elapsed().as_millis()
+    );
+    // Keep the client alive across the existing idle reaper interval.
+    tokio::time::sleep(Duration::from_secs(16)).await;
+    let usage = budget.usage();
+    println!(
+        "soak_quiet sessions={} regions={} bytes={} admission={:?} cleanup_failures={}",
+        usage.sessions,
+        usage.registered_regions,
+        usage.registered_bytes,
+        rdma.admission_usage(),
+        usage.cleanup_failures
+    );
+    if failures > 0 {
+        return Err(Error::Unknown("one or more soak pieces failed".into()));
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     if std::env::var("D7Y_RDMA_PERF").as_deref() == Ok("1") {
@@ -438,5 +564,19 @@ async fn main() -> Result<()> {
             repeats,
             protocol,
         } => run(workload, endpoints, concurrency, repeats, protocol).await,
+        Command::Soak {
+            workload,
+            endpoints,
+            concurrency,
+            seconds,
+        } => {
+            soak(
+                workload,
+                endpoints,
+                concurrency,
+                Duration::from_secs(seconds),
+            )
+            .await
+        }
     }
 }

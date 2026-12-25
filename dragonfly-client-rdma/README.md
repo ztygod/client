@@ -109,6 +109,31 @@ measured cross-VM 16 MiB Soft-RoCE workload, `maxReadBytes: 4MiB` improved
 stability. The [phase 2 results](../docs/rdma-performance-phase2-2026-12-24.md)
 include same-host behavior and the 8 MiB alternative.
 
+These profiles match the measured two-VM RXE workload.
+
+| Logical piece | `maxInFlightPieces` | `maxInFlightBytes` | `maxReadBytes` |
+|---|---:|---:|---:|
+| 4 MiB | 2 | 8MiB | 0B |
+| 16 MiB | 2 | 32MiB | 4MiB |
+| Mixed up to 16 MiB | 2 | 32MiB | 4MiB |
+
+The outgoing byte cap must accommodate the largest eligible piece. Keep
+`maxRegisteredBytes` high enough for active payloads, control MRs and leases
+still held by disk writes. A smaller `maxReadBytes` still uses one allocation
+and one MR for the full piece. The cap does not reduce its admission charge.
+`maxInFlightPieces` must be at most `maxSessions`, `maxInFlightBytes` is at most
+4 GiB minus one byte on the supported 64-bit targets, and `maxReadBytes` is at
+most 64 MiB. Zero retains the default for each of the three knobs.
+
+The `rdma_download_phase_seconds` histogram groups admission, checkout,
+native connect and worker transfer time by a fixed outcome. Checkout includes
+connect time. The `rdma_read_operations` histogram counts native operations in
+a completed logical Read before release and disk validation. The existing
+download outcome counter remains the source for successful pieces and TCP
+fallbacks. The resource gauges cover native sessions and registered or
+reserved memory. The mixed-piece Storage soak also reports active admission
+permits, including piece slots held by byte waiters.
+
 Set the tracing filter `dragonfly_rdma_perf=debug` to record per-piece
 stages. For the Storage benchmark, set `D7Y_RDMA_PERF=1` and collect stderr
 with the CSV output. The example accepts `--protocol rdma` for an RDMA-only

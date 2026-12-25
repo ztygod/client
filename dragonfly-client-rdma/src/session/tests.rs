@@ -533,6 +533,7 @@ fn admission_rotates_before_byte_or_region_exhaustion_without_poisoning() {
         options.limits.max_registered_regions = if region_bound { 4 } else { 16 };
         let server_options = options.clone();
         let (ready_tx, ready_rx) = mpsc::channel();
+        let (completed_tx, completed_rx) = mpsc::channel();
         let server = std::thread::spawn(move || {
             let budget = ResourceBudget::new(server_options.limits.clone()).unwrap();
             let mut listener = Listener::bind_native(&server_options, budget.clone()).unwrap();
@@ -560,6 +561,9 @@ fn admission_rotates_before_byte_or_region_exhaustion_without_poisoning() {
                     assert!(session.state == State::Connected);
                     session.send(b"rotate").unwrap();
                     assert_eq!(session.receive().unwrap(), b"rotate ack");
+                } else {
+                    // Local Send completion does not prove the peer has consumed the ACK.
+                    completed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                 }
                 session.try_close().unwrap();
                 assert_eq!(budget.usage().registered_bytes, 0);
@@ -590,6 +594,7 @@ fn admission_rotates_before_byte_or_region_exhaustion_without_poisoning() {
             assert_eq!(session.receive().unwrap(), b"ok");
             completed += 1;
         }
+        completed_tx.send(()).unwrap();
         session.try_close().unwrap();
         server.join().unwrap();
     }
@@ -858,11 +863,16 @@ fn callback_cancellation_drains_all_submitted_reads_and_keeps_session_reusable()
     let mut session = connect(&options, budget.clone());
     let region = decode_region(&session.receive().unwrap());
     let mut callbacks = 0;
-    let result = session.read_many_with(&[region; 32], ReadOptions::default(), |_, data| {
-        assert_eq!(data.as_slice(), &[5; 4096]);
-        callbacks += 1;
-        Err(SessionError::Cancelled)
-    });
+    let result = session.read_many_with_segments(
+        &[region; 32],
+        ReadOptions::default(),
+        std::num::NonZeroUsize::new(1536).unwrap(),
+        |_, data| {
+            assert_eq!(data.as_slice(), &[5; 4096]);
+            callbacks += 1;
+            Err(SessionError::Cancelled)
+        },
+    );
     assert!(matches!(result, Err(SessionError::Cancelled)));
     assert_eq!(callbacks, 1);
     assert!(session.state == State::Connected);
@@ -897,22 +907,20 @@ fn consumer_held_pool_capacity_observes_deadline_and_preserves_completed_bytes()
     let budget = ResourceBudget::new(options.limits.clone()).unwrap();
     let mut session = connect(&options, budget.clone());
     let region = decode_region(&session.receive().unwrap());
+    // Establish the held lease before testing a short budget for pool admission.
+    // This avoids making a successful provider round trip a timing prerequisite.
+    let held = session.read_lease(region).unwrap();
     session.timeout = Duration::from_millis(80);
-    let mut held = None;
     let result = session.read_many_with(
-        &[region; 2],
+        &[region],
         ReadOptions {
             max_in_flight: 1,
             max_in_flight_bytes: 4096,
         },
-        |_, data| {
-            held = Some(data);
-            Ok(())
-        },
+        |_, _| panic!("a second lease exceeded the pool capacity"),
     );
     assert!(matches!(result, Err(SessionError::Timeout(_))));
     assert!(session.state == State::Failed);
-    let held = held.unwrap();
     assert_eq!(held.as_slice(), &[6; 4096]);
     session.try_close().unwrap();
     assert_eq!(budget.usage().registered_bytes, 4096);
@@ -920,4 +928,129 @@ fn consumer_held_pool_capacity_observes_deadline_and_preserves_completed_bytes()
     drop(held);
     assert_eq!(budget.usage().registered_bytes, 0);
     server.join().unwrap();
+}
+
+#[test]
+fn segmented_read_keeps_partial_buffer_until_failed_endpoint_closes() {
+    let options = options();
+    let server_options = options.clone();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let budget = ResourceBudget::new(server_options.limits.clone()).unwrap();
+        let mut listener = Listener::bind_native(&server_options, budget.clone()).unwrap();
+        ready_tx.send(()).unwrap();
+        let mut session = listener.accept().unwrap();
+        let mut region = session.export(vec![7; 4096]).unwrap();
+        // Only the first segment is backed by the exported MR.
+        region.length = 8192;
+        session.send(&region_bytes(region)).unwrap();
+        assert!(session.receive().is_err());
+        session.try_close().unwrap();
+        listener.try_close().unwrap();
+        assert_eq!(budget.usage().registered_bytes, 0);
+    });
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let budget = ResourceBudget::new(options.limits.clone()).unwrap();
+    let mut session = connect(&options, budget.clone());
+    let region = decode_region(&session.receive().unwrap());
+    let segment = std::num::NonZeroUsize::new(4096).unwrap();
+    assert!(matches!(
+        session.read_lease_segmented(region, segment),
+        Err(SessionError::Native(_) | SessionError::Disconnected)
+    ));
+    let resources = session.resources().unwrap();
+    assert_eq!(
+        resources.reads.as_ref().unwrap().entries[0]
+            .value
+            .completed_bytes,
+        4096
+    );
+    let retained = budget.usage().registered_bytes;
+    handle::fail_close_for_test(&mut session.inner.as_mut().unwrap().ep.handle, true);
+    assert!(session.try_close().is_err());
+    assert_eq!(budget.usage().registered_bytes, retained);
+    handle::fail_close_for_test(&mut session.inner.as_mut().unwrap().ep.handle, false);
+    session.try_close().unwrap();
+    assert_eq!(budget.usage().registered_bytes, 0);
+    assert_eq!(budget.usage().sessions, 0);
+    server.join().unwrap();
+}
+
+fn verify_segmented_interruption(disconnect: bool) {
+    let options = options();
+    let server_options = options.clone();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (stop_tx, stop_rx) = mpsc::channel();
+    let (closed_tx, closed_rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let budget = ResourceBudget::new(server_options.limits.clone()).unwrap();
+        let mut listener = Listener::bind_native(&server_options, budget.clone()).unwrap();
+        ready_tx.send(()).unwrap();
+        let mut session = listener.accept().unwrap();
+        let region = session.export(vec![7; 8192]).unwrap();
+        session.send(&region_bytes(region)).unwrap();
+        if disconnect {
+            // Keep the provider progressing until the test observes the first segment.
+            let _ = session.receive_idle(Duration::from_secs(5), || stop_rx.try_recv().is_ok());
+        } else {
+            assert!(session.receive().is_err());
+        }
+        session.try_close().unwrap();
+        listener.try_close().unwrap();
+        assert_eq!(budget.usage().registered_bytes, 0);
+        closed_tx.send(()).unwrap();
+    });
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let budget = ResourceBudget::new(options.limits.clone()).unwrap();
+    let mut session = connect(&options, budget.clone());
+    let region = decode_region(&session.receive().unwrap());
+    let segment = std::num::NonZeroUsize::new(4096).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(if disconnect { 5 } else { 1 });
+    session.after_read_segment = Some(Box::new(move || {
+        if disconnect {
+            stop_tx.send(()).unwrap();
+            closed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        } else {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        }
+    }));
+    let result = session.transaction_until(deadline, |session| {
+        session.read_lease_segmented(region, segment)
+    });
+    if disconnect {
+        assert!(
+            matches!(
+                result,
+                Err(SessionError::Native(_) | SessionError::Disconnected)
+            ),
+            "{result:?}"
+        );
+    } else {
+        assert!(
+            matches!(result, Err(SessionError::Timeout(_))),
+            "{result:?}"
+        );
+    }
+    let resources = session.resources().unwrap();
+    assert_eq!(
+        resources.reads.as_ref().unwrap().entries[0]
+            .value
+            .completed_bytes,
+        4096
+    );
+    assert!(session.state == State::Failed);
+    session.try_close().unwrap();
+    assert_eq!(budget.usage().registered_bytes, 0);
+    assert_eq!(budget.usage().sessions, 0);
+    server.join().unwrap();
+}
+
+#[test]
+fn segmented_read_does_not_reset_the_deadline_between_segments() {
+    verify_segmented_interruption(false);
+}
+
+#[test]
+fn segmented_read_never_publishes_after_peer_disconnect() {
+    verify_segmented_interruption(true);
 }

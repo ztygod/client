@@ -32,7 +32,7 @@ pub(super) struct NativeRead {
     region: RemoteRegion,
     index: usize,
     posted: bool,
-    completed_bytes: usize,
+    pub(super) completed_bytes: usize,
 }
 
 impl Session {
@@ -87,17 +87,15 @@ impl Session {
                 .try_into()
                 .map_err(|_| SessionError::Protocol("region length overflows usize"))?,
         };
-        self.transaction(|session| {
-            session.drive_reads(
-                std::slice::from_ref(&region),
-                options,
-                max_read_bytes.get(),
-                |_, data| {
-                    result = Some(data);
-                    Ok(())
-                },
-            )
-        })?;
+        self.read_many_with_segments(
+            std::slice::from_ref(&region),
+            options,
+            max_read_bytes,
+            |_, data| {
+                result = Some(data);
+                Ok(())
+            },
+        )?;
         result.ok_or(SessionError::Protocol("read completed without data"))
     }
 
@@ -122,8 +120,19 @@ impl Session {
         options: ReadOptions,
         consume: impl FnMut(usize, CompletedRead) -> Result<(), SessionError>,
     ) -> Result<(), SessionError> {
-        let drained_cancel =
-            self.transaction(|session| session.drive_reads(regions, options, usize::MAX, consume))?;
+        self.read_many_with_segments(regions, options, NonZeroUsize::MAX, consume)
+    }
+
+    pub(super) fn read_many_with_segments(
+        &mut self,
+        regions: &[RemoteRegion],
+        options: ReadOptions,
+        max_read_bytes: NonZeroUsize,
+        consume: impl FnMut(usize, CompletedRead) -> Result<(), SessionError>,
+    ) -> Result<(), SessionError> {
+        let drained_cancel = self.transaction(|session| {
+            session.drive_reads(regions, options, max_read_bytes.get(), consume)
+        })?;
         if drained_cancel {
             Err(SessionError::Cancelled)
         } else {
@@ -203,7 +212,7 @@ impl Session {
             if draining {
                 // EAGAIN means this operation was not accepted. Its context and
                 // allocation can return to the pool without a CQ completion.
-                if let Some(context) = self
+                while let Some(context) = self
                     .window()?
                     .entries
                     .iter()
@@ -352,6 +361,10 @@ impl Session {
                         // context and MR owned by the window for the next segment.
                         entry.value.completed_bytes += max_read_bytes;
                         entry.value.posted = false;
+                        #[cfg(test)]
+                        if let Some(hook) = self.after_read_segment.as_mut() {
+                            hook();
+                        }
                         continue;
                     }
                     let entry = self.window_mut()?.take(event.context as usize)?;

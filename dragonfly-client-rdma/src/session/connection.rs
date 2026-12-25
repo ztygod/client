@@ -84,6 +84,8 @@ pub struct Session {
     state: State,
     timeout: Duration,
     deadline: Option<Instant>,
+    #[cfg(test)]
+    after_read_segment: Option<Box<dyn FnMut() + Send>>,
 }
 impl Session {
     /// Connect using a new resource budget. Use connect_with_budget to share limits.
@@ -170,6 +172,8 @@ impl Session {
             state: State::Connecting,
             timeout,
             deadline: None,
+            #[cfg(test)]
+            after_read_segment: None,
         };
         // Own the complete bundle before a native bind/enable can fail.
         let r = session.resources()?;

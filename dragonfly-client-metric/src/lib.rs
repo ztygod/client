@@ -15,7 +15,10 @@
  */
 
 mod rdma;
-pub use rdma::register_rdma_resources;
+pub use rdma::{
+    observe_rdma_phase, observe_rdma_read_operations, register_rdma_resources, RdmaOutcome,
+    RdmaPhase,
+};
 
 use bytes::Bytes;
 use dragonfly_api::common::v2::{Range, TrafficType};

@@ -19,8 +19,77 @@ use dragonfly_client_rdma::ResourceBudget;
 use prometheus::{
     core::{Collector, Desc},
     proto::MetricFamily,
-    IntGaugeVec, Opts,
+    Histogram, HistogramOpts, HistogramVec, IntGaugeVec, Opts,
 };
+
+use std::{sync::LazyLock, time::Duration};
+
+static DOWNLOAD_PHASE: LazyLock<HistogramVec> = LazyLock::new(|| {
+    HistogramVec::new(
+        HistogramOpts::new(
+            "rdma_download_phase_seconds",
+            "RDMA download stage duration.",
+        )
+        .namespace(SERVICE_NAME)
+        .subsystem(NAME)
+        .buckets(vec![
+            0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 2.5, 5.0,
+        ]),
+        &["phase", "outcome"],
+    )
+    .expect("RDMA phase metric is valid")
+});
+
+static READ_OPERATIONS: LazyLock<Histogram> = LazyLock::new(|| {
+    Histogram::with_opts(
+        HistogramOpts::new(
+            "rdma_read_operations",
+            "Completed native Reads per successful logical Read.",
+        )
+        .namespace(SERVICE_NAME)
+        .subsystem(NAME)
+        .buckets(vec![1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 256.0]),
+    )
+    .expect("RDMA Read metric is valid")
+});
+
+#[derive(Clone, Copy)]
+pub enum RdmaPhase {
+    Admission,
+    Checkout,
+    Connect,
+    Transfer,
+}
+
+#[derive(Clone, Copy)]
+pub enum RdmaOutcome {
+    Success,
+    Failure,
+    Timeout,
+    Cancelled,
+}
+
+pub fn observe_rdma_phase(phase: RdmaPhase, outcome: RdmaOutcome, elapsed: Duration) {
+    let phase = match phase {
+        RdmaPhase::Admission => "admission",
+        RdmaPhase::Checkout => "checkout",
+        RdmaPhase::Connect => "connect",
+        RdmaPhase::Transfer => "transfer",
+    };
+    let outcome = match outcome {
+        RdmaOutcome::Success => "success",
+        RdmaOutcome::Failure => "failure",
+        RdmaOutcome::Timeout => "timeout",
+        RdmaOutcome::Cancelled => "cancelled",
+    };
+    DOWNLOAD_PHASE
+        .with_label_values(&[phase, outcome])
+        .observe(elapsed.as_secs_f64());
+}
+
+pub fn observe_rdma_read_operations(count: u64) {
+    READ_OPERATIONS.observe(count as f64);
+}
 
 struct RdmaResources {
     budgets: Vec<(&'static str, ResourceBudget)>,
@@ -62,6 +131,8 @@ pub fn register_rdma_resources(
     if budgets.is_empty() {
         return Ok(());
     }
+    super::REGISTRY.register(Box::new(DOWNLOAD_PHASE.clone()))?;
+    super::REGISTRY.register(Box::new(READ_OPERATIONS.clone()))?;
 
     let gauge = |name, description| {
         IntGaugeVec::new(
