@@ -1,0 +1,44 @@
+docs/rdma-delivery/issue-update.md
+  s_b22cf0c16a213c::t_adc76d6d5d5bb6 1-34
+docs/rdma-final-report.md
+  s_b22cf0c16a213c::t_315512afd9ea40 58
+  s_b22cf0c16a213c::t_046822a371f8e8 1-8,10-57,59-65
+  s_b22cf0c16a213c::t_2dd3e638725465 9
+dragonfly-client-rdma/DEPLOYMENT.md
+  s_b22cf0c16a213c::t_55699d28591998 1-65
+docs/rdma-community-review.md
+  s_b22cf0c16a213c::t_adc76d6d5d5bb6 65-78
+README.md
+  s_b22cf0c16a213c::t_55699d28591998 18-21
+docs/rdma-delivery/ospp-closeout-draft.md
+  s_b22cf0c16a213c::t_adc76d6d5d5bb6 1-25
+docs/rdma-evidence.sha256
+  s_b22cf0c16a213c::t_046822a371f8e8 1-4
+dragonfly-client-rdma/PROTOCOL.md
+  s_b22cf0c16a213c::t_55699d28591998 46-50
+dragonfly-client-rdma/VALIDATION.md
+  s_b22cf0c16a213c::t_55699d28591998 3-5,132
+dragonfly-client-rdma/ARCHITECTURE.md
+  s_b22cf0c16a213c::t_55699d28591998 1-49
+docs/rdma-delivery/pr-description.md
+  s_b22cf0c16a213c::t_adc76d6d5d5bb6 1-41
+dragonfly-client-rdma/README.md
+  s_b22cf0c16a213c::t_55699d28591998 6-8,53
+  s_b22cf0c16a213c::t_15e2ebccefb1b4 54
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d6ab55449407f7449f0e5c79f8eb9917619c7315",
+  "prompts": {},
+  "sessions": {
+    "s_b22cf0c16a213c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a72f-154f-7c31-b7f6-5d5a93a19f25",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "ztygod <2739022972@qq.com>"
+    }
+  }
+}
