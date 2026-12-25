@@ -1,0 +1,99 @@
+dragonfly-client-storage/src/client/rdma.rs
+  s_b22cf0c16a213c::t_f02ac668161f7c 70-71,105,149,198,227,229-230,232,260,262,264,274,276-282,303-322,324,327-330,333-337,368,378,394-397
+  s_b22cf0c16a213c::t_32992faf549398 45,49-67,141,148,179-180,184,187,197,223-225,239,241,252-254,256,263,326,342-344,370-373,375,392,398-408
+  s_b22cf0c16a213c::t_4564b79d29c5fd 242-244,249-251
+  s_b22cf0c16a213c::t_b6a626e3812860 393
+  s_b22cf0c16a213c::t_85705cc6654227 245-248,388
+dragonfly-client-rdma/src/session/listener.rs
+  s_b22cf0c16a213c::t_339b382c488a69 91,98,136-138,159-177,180-184
+dragonfly-client-storage/src/rdma.rs
+  s_b22cf0c16a213c::t_f02ac668161f7c 52,147-153,157,159,338
+  s_b22cf0c16a213c::t_32992faf549398 208-223,314,328
+  s_b22cf0c16a213c::t_68d8295a1652e6 311-313
+  s_b22cf0c16a213c::t_65194b04f71139 315-317,325-327
+  s_b22cf0c16a213c::t_bcf7dde490e735 329
+  s_b22cf0c16a213c::t_bd48e448b134d1 291-310,318-324
+dragonfly-client-rdma/src/limits.rs
+  s_b22cf0c16a213c::t_ad698a50ff8b6b 172
+dragonfly-client/src/resource/piece.rs
+  s_b22cf0c16a213c::t_f02ac668161f7c 1153
+  s_b22cf0c16a213c::t_9d8d1d0c3ef7b6 1185-1187,1543-1548,1624-1627,1653-1681
+dragonfly-client-rdma/src/session/unsupported.rs
+  s_b22cf0c16a213c::t_339b382c488a69 59-65
+  s_b22cf0c16a213c::t_f02ac668161f7c 81-87
+dragonfly-client-storage/src/server/rdma.rs
+  s_b22cf0c16a213c::t_339b382c488a69 104
+  s_b22cf0c16a213c::t_32992faf549398 47,146-147,153,156,160-169,171,173-177,183,186-189,199-201,314-317
+  s_b22cf0c16a213c::t_f02ac668161f7c 246-250,312-313
+  s_b22cf0c16a213c::t_ea667e184ceb1d 308-311
+dragonfly-client/src/grpc/dfdaemon_upload.rs
+  s_b22cf0c16a213c::t_f02ac668161f7c 89,274
+  s_b22cf0c16a213c::t_ae767187f6381c 88
+dragonfly-client-rdma/README.md
+  s_b22cf0c16a213c::t_586fdafb78ace0 102-105,184-185
+  s_b22cf0c16a213c::t_75d5f8c47f4fe7 186
+  s_02ea47e13c81c3::t_83b9fcf46a5bc7 80-81,93-96
+dragonfly-client-rdma/src/session/connection.rs
+  s_b22cf0c16a213c::t_d3df69472c1f60 22-24
+  s_b22cf0c16a213c::t_f02ac668161f7c 110-127,130-132,140-142
+  s_b22cf0c16a213c::t_339b382c488a69 63,181,225-247,403-408,554,556-576,588-589,595,597-600,624,626-627
+  s_b22cf0c16a213c::t_6787fd8822ae03 553
+  s_b22cf0c16a213c::t_270d70a4407cef 555
+  s_9b4ac9ac84d7c3::t_41891c5c166253 513-514
+dragonfly-client-rdma/src/worker.rs
+  s_b22cf0c16a213c::t_f02ac668161f7c 46-57,64-66,70,75-81,94-95,122-125,169-172,232-234,295-304
+  s_b22cf0c16a213c::t_ad698a50ff8b6b 328-383,385-388,390-438
+  s_b22cf0c16a213c::t_a1317cb19392ce 44-45
+  s_b22cf0c16a213c::t_c40a5c7abc0f73 384
+  s_b22cf0c16a213c::t_0eae6e915deebc 389
+dragonfly-client-rdma/src/session/exports.rs
+  s_b22cf0c16a213c::t_ad698a50ff8b6b 105,112
+dragonfly-client/src/resource/piece_collector.rs
+  s_b22cf0c16a213c::t_f02ac668161f7c 17,69,95,1171-1172,1174,1178-1180
+dragonfly-client-rdma/PROTOCOL.md
+  s_b22cf0c16a213c::t_586fdafb78ace0 1,10,26-27,41,61-62,72-78,87-92,94-98
+  s_b22cf0c16a213c::t_c259e29fb500c4 63-65,69-71
+  s_02ea47e13c81c3::t_c7b21cafd7abfa 18-22,33,44,66-68
+dragonfly-client-rdma/src/session/tests.rs
+  s_b22cf0c16a213c::t_4405118b5df369 52,60,82
+  s_b22cf0c16a213c::t_49062cba233d7c 48-51,53-59,61-81,83-86
+  s_b22cf0c16a213c::t_339b382c488a69 99
+  s_b22cf0c16a213c::t_1ddf06341a203a 47,1097-1128,1131-1132,1134-1170
+  s_b22cf0c16a213c::t_55848549b83253 1129-1130,1133
+dragonfly-client-core/src/error/mod.rs
+  s_b22cf0c16a213c::t_f3ed8cf809ed2e 37-44
+dragonfly-client-rdma/examples/verify_read_export_lifecycle.rs
+  s_b22cf0c16a213c::t_74691fa14734e9 44,159,162,173,178,312
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "98e90362fb53029e0faed31b5e6ac64f5b7e0c93",
+  "prompts": {},
+  "sessions": {
+    "s_02ea47e13c81c3": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ac03-d684-74c2-b263-b420cd803230",
+        "model": "unknown"
+      },
+      "human_author": "ztygod <2739022972@qq.com>"
+    },
+    "s_9b4ac9ac84d7c3": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ac1a-1964-7633-8a34-ba0b6f513117",
+        "model": "unknown"
+      },
+      "human_author": "ztygod <2739022972@qq.com>"
+    },
+    "s_b22cf0c16a213c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a72f-154f-7c31-b7f6-5d5a93a19f25",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "ztygod <2739022972@qq.com>"
+    }
+  }
+}
