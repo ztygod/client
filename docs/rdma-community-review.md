@@ -62,3 +62,17 @@ commands. Hardware verbs testing, multi-Peer contention, and adaptive
 admission remain separate validation items. The crossover compares code
 versions under one environment and does not establish hardware
 performance or universal RXE settings.
+
+## Vortex adaptation decisions for maintainers
+
+| Boundary | Current implementation | Review decision |
+|---|---|---|
+| Discovery | Initial gRPC metadata on the three piece-sync RPCs carries a versioned, concrete verbs endpoint. | Confirm the compatibility and versioning contract for this header, or name the API dependency if the project wants a schema field. |
+| Message semantics | Request uses the existing regular/persistent/cache Vortex variants. Error and Ready wrap existing Vortex error/piece metadata packets. Ready adds the export identity, address and key. | Confirm which Vortex packet semantics must stay shared and how incompatible versions should be rejected. |
+| Wire compatibility | The transport uses an FI_EP_MSG control exchange and one-sided Reads. Release/ACK are defined by RDMA v1. The socket TCP/QUIC path keeps its existing framing. | Decide whether this implementation proceeds as an experimental lane or should align with the separate tagged messaging proposal before integration. |
+| Fallback | Capability mismatches follow the configured socket path in prefer mode; eligible RDMA transfer or integrity failures use one same-peer TCP retry. Require returns the RDMA error for that attempt. | Confirm the whole-piece retry boundary and telemetry expected by upstream. |
+| Resource safety | The receiver stops using the key before Release. The exporter deregisters before ACK and retains ownership if provider cleanup fails. | Confirm the trusted-peer assumption and require provider-specific analysis of key revocation and address reuse before production. |
+
+Review targets: [discovery and control framing](../dragonfly-client-rdma/PROTOCOL.md),
+[integration tracker](https://github.com/dragonflyoss/client/issues/2193), and
+[separate tagged messaging proposal](https://github.com/dragonflyoss/design/pull/21).

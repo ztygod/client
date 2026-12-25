@@ -15,6 +15,10 @@ Dragonfly client written in Rust. It can serve as both a peer and a seed peer.
 
 You can find the full documentation on the [d7y.io](https://d7y.io).
 
+The experimental Linux RDMA transport has a [configuration guide](dragonfly-client-rdma/README.md),
+[deployment and reproduction instructions](dragonfly-client-rdma/DEPLOYMENT.md),
+and a [final validation report](docs/rdma-final-report.md).
+
 ## Community
 
 Join the conversation and help the community grow. Here are the ways to get involved:

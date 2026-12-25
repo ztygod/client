@@ -1,5 +1,8 @@
 # RDMA validation record
 
+The [final report](../docs/rdma-final-report.md) tracks completed and open
+acceptance items. This document preserves earlier runs and reference commands.
+
 Historical results and acceptance procedures for
 [OSPP 2672e0087](https://summer.ospp.ac.cn/org/prodetail/2672e0087?lang=zh&list=pro).
 
@@ -126,7 +129,7 @@ libfabric versions, provider/domain and resource limits. Archive both
 endpoints' output, counters and applicable NIC, driver, firmware and link
 details. Record whether `--release-exports` was enabled for diagnostic runs.
 
-## Remaining validation and acceptance
+## Earlier acceptance plan
 
 - Confirm Vortex adaptation, discovery and release rules in
   [client#2193](https://github.com/dragonflyoss/client/issues/2193).

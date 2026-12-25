@@ -3,8 +3,9 @@
 On Linux, dfdaemon can transfer regular, persistent, and persistent-cache pieces
 using libfabric verbs.
 
-See the [protocol draft](PROTOCOL.md) for wire and lifetime rules and the
-[validation record](VALIDATION.md) for reported results and acceptance steps.
+See the [architecture](ARCHITECTURE.md), [protocol draft](PROTOCOL.md),
+[deployment and reproduction guide](DEPLOYMENT.md), and
+[final validation report](../docs/rdma-final-report.md).
 
 ## Build and probe
 
@@ -48,6 +49,8 @@ Keep this binary separate from standard release and packaging inputs.
 Do not enable the experimental transport in production until the community
 confirms the safety contract and the target verbs provider's behavior is
 analyzed and validated on physical hardware.
+
+## RDMA configuration
 
 Configure the RDMA interface on each serving peer. Use a concrete address on
 the trusted peer network. The optional domain is the local libfabric domain.

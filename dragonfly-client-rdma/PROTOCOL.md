@@ -43,7 +43,11 @@ The downloader checks the response type, piece number, offset, exact length
 and presence of a digest before posting a Read. Data is kept in the registered
 Read buffer until a matching completion is observed. After release is
 acknowledged, the downloader gives Storage the completed bytes, and Storage
-checks the digest and publishes completion after the file write. Ready and
+checks the digest and publishes completion after the file write. A configured
+native Read cap can split the logical piece into sequential Reads on the same
+local MR and remote export. Both offsets advance after each matching CQ
+completion. Release follows the final completion, with one deadline covering
+the transaction. There are no additional control messages per segment. Ready and
 Error reuse Vortex packet types inside RDMA-specific framing. Those RDMA
 frames are incompatible with a TCP or QUIC Vortex connection.
 
