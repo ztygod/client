@@ -30,6 +30,14 @@ pub enum DFError {
     #[error(transparent)]
     IO(#[from] std::io::Error),
 
+    /// An RDMA capability or transfer error.
+    #[error("RDMA: {0}")]
+    Rdma(String),
+
+    /// A cancelled RDMA operation must not trigger a socket retry.
+    #[error("RDMA operation cancelled")]
+    RdmaCancelled,
+
     /// The error for environment variable.
     #[error(transparent)]
     VarError(#[from] std::env::VarError),
