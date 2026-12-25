@@ -3,9 +3,14 @@
 On Linux, dfdaemon can transfer regular, persistent, and persistent-cache pieces
 using libfabric verbs.
 
-See the [architecture](ARCHITECTURE.md), [protocol draft](PROTOCOL.md),
-[deployment and reproduction guide](DEPLOYMENT.md), and
-[final validation report](../docs/rdma-final-report.md).
+Scheduler selects the upstream peer through the existing control plane. The
+peer can advertise an RDMA endpoint through piece-sync metadata. Storage
+selects the transport, manages admission and session checkout, and verifies
+and writes the full logical piece. A worker owns each native session and
+retains admission permits while executing native work. The native layer
+keeps registrations and buffers until the corresponding operation completes
+or teardown succeeds. See the [protocol](PROTOCOL.md) for discovery, wire
+frames, and resource lifetimes.
 
 ## Build and probe
 
@@ -34,8 +39,7 @@ again. Set `PKG_CONFIG_PATH` for a custom libfabric installation.
 
 For a GNU/Linux RDMA build, install the libfabric and verbs runtime on the host
 (`libfabric1` and `ibverbs-providers` on Debian). The static musl variants provide
-TCP and QUIC. See the [validation record](VALIDATION.md#full-client-risc-v64-validation)
-for the scope of RISC-V64 cross-build and emulation testing.
+TCP and QUIC.
 
 Build on Linux with libfabric >= 1.17 and its verbs provider.
 
@@ -46,6 +50,7 @@ readelf -d target/rdma/release/dfdaemon | grep -F '[libfabric.so.1]'
 ```
 
 Keep this binary separate from standard release and packaging inputs.
+Size the service memlock limit for registrations and provider overhead.
 Do not enable the experimental transport in production until the community
 confirms the safety contract and the target verbs provider's behavior is
 analyzed and validated on physical hardware.
@@ -98,21 +103,14 @@ larger than the byte cap fails immediately under the normal RDMA mode policy.
 The native registration budget still accounts for control buffers and data
 held by Storage after the transfer has left admission.
 
-For the measured 4 MiB Soft-RoCE workload, `maxInFlightPieces: 2` and
-`maxInFlightBytes: 8MiB` provide a starting point. See the
-[performance analysis](../docs/rdma-performance-2026-12-24.md) for throughput,
-tail latency and failure rates at higher offered concurrency.
-
 `maxReadBytes` limits one native RDMA Read without changing the logical piece.
 It defaults to zero (one Read per piece). With a nonzero limit, the client
 issues sequential Reads against the same remote export and local registration,
 releases the export after the last completion, and gives Storage one complete
-lease to verify. All Reads share the original transaction deadline. On the
-measured cross-VM 16 MiB Soft-RoCE workload, `maxReadBytes: 4MiB` improved
-stability. The [phase 2 results](../docs/rdma-performance-phase2-2026-12-24.md)
-include same-host behavior and the 8 MiB alternative.
+lease to verify. All Reads share the original transaction deadline.
 
-These profiles match the measured two-VM RXE workload.
+Use these values as starting profiles for an RXE lab. Tune them for the
+target provider and workload.
 
 | Logical piece | `maxInFlightPieces` | `maxInFlightBytes` | `maxReadBytes` |
 |---|---:|---:|---:|
@@ -147,9 +145,6 @@ unavailability, transfer fallback, digest fallback, and failure. The
 `rdma_sessions`, `rdma_registered_bytes`, `rdma_registered_regions`,
 `rdma_cached_export_bytes` and `rdma_cleanup_failures` gauges report resource
 usage by `direction` during metrics scrapes.
-
-The [acceptance and benchmarking procedure](VALIDATION.md#storage-piece-benchmark)
-contains the reproducible TCP/RDMA matrix and full-daemon reference case.
 
 A native close failure can leave resources retained. Monitor
 `rdma_cleanup_failures` and restart the service if the resources cannot be
@@ -186,6 +181,55 @@ until connection close. For a separate trusted-peer early-release run, add
 `--release-exports` to the server command and record the registered bytes,
 regions and cached bytes printed after each request. Missing or mismatched
 releases retain exports until endpoint close.
+
+## Storage piece benchmark
+
+Run the fixture on a Linux uploader and the download matrix on a Linux
+downloader. Use the same uploader, destination filesystem, link, fixture and
+checksum policy for both protocols. The uploader address below is an example
+and must be replaced with the address of its RDMA interface.
+
+```sh
+cargo build --locked --release -p dragonfly-client-storage --features rdma \
+  --example benchmark_peer_pieces
+```
+
+On the uploader, seed the fixture and start both listeners. Use the printed PID
+to sample the uploader with `pidstat -H -u -r -p <PID> 1` into a timestamped log.
+
+```sh
+target/release/examples/benchmark_peer_pieces serve \
+  --tcp-addr 192.0.2.10:65008 --rdma-addr 192.0.2.10:65009 \
+  --work-dir /mnt/benchmark
+```
+
+On the downloader, run the matrix. Both commands use the same sizes and piece
+count by default. If you change either, pass the same value to both commands.
+
+```sh
+target/release/examples/benchmark_peer_pieces run \
+  --tcp-addr 192.0.2.10:65008 --rdma-addr 192.0.2.10:65009 \
+  --work-dir /mnt/benchmark > piece-runs.csv 2> piece-summary.log
+```
+
+The default matrix has 72 trials across both protocols, with four piece sizes
+(64 KiB, 1 MiB, 4 MiB and 16 MiB), concurrency 1, 8 and 32, and three repeats.
+Each trial verifies the fixture and persists every piece into a fresh
+directory. Protocol order alternates across repeats. The CSV includes the trial start,
+elapsed time, throughput, per-piece p50 and p95 latency, and downloader CPU
+time. Per-piece outcomes are recorded in the stderr log.
+Join the uploader CPU and RSS samples against the trial time ranges. Record
+revision, toolchain, provider and domain, system architecture, NIC and
+firmware, link speed and run settings alongside the CSV. The runner fails on a
+transport, checksum or write error, keeping fallback out of the RDMA samples.
+The runner and uploader accept `--rdma-timeout-secs`. Use the same value on
+both peers, record it with the results and keep any timed-out runs in the report.
+
+For a daemon smoke test, warm the same fixture on the uploader before
+testing either protocol. Use `off` on both nodes for TCP and `prefer` on the
+uploader with `require` on the downloader for pure RDMA. Download with
+`dfget --disable-back-to-source` and verify the output hash, peer bytes,
+and RDMA success and fallback counts.
 
 ## Tests
 

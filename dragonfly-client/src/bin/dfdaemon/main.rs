@@ -156,7 +156,7 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<(), anyhow::Error> {
     // Install the default crypto provider for rustls.
-    dragonfly_client_util::tls::install_crypto_provider();
+    dragonfly_client_util::tls::install_crypto_provider()?;
 
     // Parse command line arguments.
     let args = Args::parse();
@@ -376,7 +376,10 @@ async fn main() -> Result<(), anyhow::Error> {
         dynconfig.clone(),
         shutdown.clone(),
         shutdown_complete_tx.clone(),
-    );
+    )
+    .inspect_err(|err| {
+        error!("initialize proxy server failed: {}", err);
+    })?;
 
     // Initialize system monitor.
     let system_monitor = SystemMonitor::new(config.host.ip.unwrap(), config.upload.bandwidth_limit);

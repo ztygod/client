@@ -31,6 +31,7 @@ name = "dfctl"
 path = "src/bin/dfctl/main.rs"
 
 [features]
+fips = ["dragonfly-client-util/fips", "dragonfly-client-storage/fips"]
 rdma = ["dragonfly-client-storage/rdma"]
 
 [dependencies]
@@ -41,6 +42,7 @@ async-trait.workspace = true
 dragonfly-client-backend.workspace = true
 dragonfly-client-metric.workspace = true
 dragonfly-client-util.workspace = true
+dragonfly-hashring.workspace = true
 dragonfly-api.workspace = true
 oci-client.workspace = true
 rcgen.workspace = true
@@ -57,6 +59,7 @@ rustls-pki-types.workspace = true
 tonic.workspace = true
 tonic-reflection.workspace = true
 tokio-stream.workspace = true
+tokio-util.workspace = true
 reqwest.workspace = true
 url.workspace = true
 http.workspace = true
@@ -76,12 +79,11 @@ leaky-bucket.workspace = true
 dashmap.workspace = true
 tonic-health.workspace = true
 axum.workspace = true
-hashring.workspace = true
 fastrand.workspace = true
 opendal.workspace = true
 regex.workspace = true
 serde_regex.workspace = true
-dragonfly-client-request = { version = "1.7.3", features = ["preheat"] }
+dragonfly-client-request = { version = "1.15.1", features = ["preheat"] }
 tracing-appender = "0.2.4"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "time", "chrono"] }
 tracing-panic = "0.1.2"
@@ -89,14 +91,14 @@ tracing-opentelemetry = "0.32.0"
 opentelemetry = { version = "=0.31.0", default-features = false, features = ["trace"] }
 opentelemetry-otlp = { version = "=0.31.1", default-features = false, features = ["trace", "grpc-tonic", "http-proto", "reqwest-blocking-client"] }
 opentelemetry_sdk = { version = "=0.31.0", default-features = false, features = ["trace", "rt-tokio"] }
-opentelemetry-semantic-conventions = { version = "=0.32.1", features = ["semconv_experimental"] }
+opentelemetry-semantic-conventions = { version = "=0.33.1", features = ["semconv_experimental"] }
 rolling-file = "0.2.0"
 pprof = { version = "0.15", features = ["flamegraph", "protobuf-codec"] }
 tower = { version = "=0.5.3", features = ["limit", "load-shed", "buffer"] }
 indicatif = "0.18.4"
 http-body-util.workspace = true
 termion = "4.0.6"
-tabled = "0.21.0"
+tabled = "0.22.0"
 path-absolutize = "3.1.1"
 rand = "0.9.4"
 glob = "0.3.3"

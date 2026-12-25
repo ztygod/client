@@ -10,6 +10,7 @@ license.workspace = true
 edition.workspace = true
 
 [features]
+fips = ["dragonfly-client-util/fips", "quinn/rustls-aws-lc-rs-fips"]
 rdma = ["dragonfly-client-rdma/rdma"]
 
 [dependencies]

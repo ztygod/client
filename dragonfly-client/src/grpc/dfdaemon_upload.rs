@@ -22,9 +22,10 @@ use dragonfly_api::common::v2::{
 use dragonfly_api::dfdaemon::v2::{
     dfdaemon_upload_client::DfdaemonUploadClient as DfdaemonUploadGRPCClient,
     dfdaemon_upload_server::{DfdaemonUpload, DfdaemonUploadServer as DfdaemonUploadGRPCServer},
-    DeleteCacheTaskRequest, DeletePersistentCacheTaskRequest, DeletePersistentTaskRequest,
-    DeleteTaskRequest, DownloadCachePieceRequest, DownloadCachePieceResponse,
-    DownloadCacheTaskRequest, DownloadCacheTaskResponse, DownloadPersistentCacheTaskRequest,
+    DeleteCacheTaskRequest, DeleteImageRequest, DeleteImageResponse,
+    DeletePersistentCacheTaskRequest, DeletePersistentTaskRequest, DeleteTaskRequest,
+    DownloadCachePieceRequest, DownloadCachePieceResponse, DownloadCacheTaskRequest,
+    DownloadCacheTaskResponse, DownloadPersistentCacheTaskRequest,
     DownloadPersistentCacheTaskResponse, DownloadPersistentTaskRequest,
     DownloadPersistentTaskResponse, DownloadTaskRequest, DownloadTaskResponse, Entry,
     ListTaskEntriesRequest, ListTaskEntriesResponse, StatCacheTaskRequest, StatLocalTaskRequest,
@@ -52,9 +53,11 @@ use dragonfly_client_metric::{
     collect_update_task_started_metrics,
 };
 use dragonfly_client_util::{
-    digest::{is_blob_url, is_manifest_digest_url, verify_file_digest, Digest},
+    digest::{is_blob_digest_url, is_manifest_digest_url, verify_file_digest, Digest},
     http::{hashmap_to_headermap, headermap_to_hashmap, parse_range_header},
-    id_generator::{repository_revision, PersistentTaskIDParameter, TaskIDParameter},
+    id_generator::{
+        repository_revision, ImageIDParameter, PersistentTaskIDParameter, TaskIDParameter,
+    },
     ratelimiter::bbr::BBR,
     shutdown,
     sysinfo::SystemMonitor,
@@ -314,7 +317,9 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
             .task_id(
                 if let Some(content) = download.content_for_calculating_task_id.clone() {
                     TaskIDParameter::Content(content)
-                } else if download.enable_task_id_based_blob_digest && is_blob_url(&download.url) {
+                } else if download.enable_task_id_based_blob_digest
+                    && is_blob_digest_url(&download.url)
+                {
                     TaskIDParameter::BlobDigestBased(download.url.clone())
                 } else if download.enable_task_id_based_blob_digest
                     && is_manifest_digest_url(&download.url)
@@ -383,6 +388,10 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
                         return Err(Status::internal(err.to_string()));
                     }
                 }
+            }
+            Err(err @ ClientError::ValidationError(_)) => {
+                error!("download started failed by validation: {}", err);
+                return Err(Status::invalid_argument(err.to_string()));
             }
             Err(err) => {
                 error!("download started failed: {}", err);
@@ -918,10 +927,74 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
                 collect_delete_task_failure_metrics(TaskType::Standard as i32);
 
                 error!("delete task: {}", err);
-                Status::internal(err.to_string())
+                match err {
+                    ClientError::TaskNotFound(id) => {
+                        Status::not_found(format!("task not found: {id}"))
+                    }
+                    _ => Status::internal(err.to_string()),
+                }
             })?;
 
         Ok(Response::new(()))
+    }
+
+    /// Deletes the tasks of the image which are not referenced by other images in
+    /// the peer, and returns the deleted and retained task ids.
+    #[instrument(skip_all, fields(host_id, image_id, remote_ip))]
+    async fn delete_image(
+        &self,
+        request: Request<DeleteImageRequest>,
+    ) -> Result<Response<DeleteImageResponse>, Status> {
+        // If the parent context is set, use it as the parent context for the span.
+        if let Some(parent_ctx) = request.extensions().get::<Context>() {
+            let _ = Span::current().set_parent(parent_ctx.clone());
+        };
+
+        // Clone the request.
+        let request = request.into_inner();
+
+        // Generate the host id.
+        let host_id = self.task.id_generator.host_id();
+
+        // Generate the image id by the manifest url.
+        let image_id = self
+            .task
+            .id_generator
+            .image_id(ImageIDParameter::ManifestURLBased(request.url.clone()))
+            .map_err(|e| {
+                error!("generate image id: {}", e);
+                Status::invalid_argument(e.to_string())
+            })?;
+
+        // Span record the host id, image id and remote ip.
+        Span::current().record("host_id", host_id.as_str());
+        Span::current().record("image_id", image_id.as_str());
+        Span::current().record(
+            "remote_ip",
+            request.remote_ip.clone().unwrap_or_default().as_str(),
+        );
+
+        // Delete all the platforms of the image if the platform is not specified or empty.
+        let platform = request
+            .platform
+            .as_deref()
+            .filter(|platform| !platform.is_empty());
+        info!(
+            "delete image {} {:?} in upload server",
+            request.url, platform
+        );
+
+        // Delete the image from the local storage.
+        let response = self
+            .task
+            .delete_image(&image_id, platform, host_id.as_str())
+            .await
+            .map_err(|err| {
+                error!("delete image: {}", err);
+                Status::internal(err.to_string())
+            })?;
+
+        Ok(Response::new(response))
     }
 
     /// The stream of the sync pieces response.
@@ -972,56 +1045,57 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
         let (out_stream_tx, out_stream_rx) = mpsc::channel(128);
         tokio::spawn(
             async move {
-                let task = match task_manager.get(task_id.as_str()) {
-                    Ok(Some(task)) => {
-                        if task.is_failed() {
-                            error!("get task {} failed", task_id);
+                loop {
+                    // Get the task on every round, since it may fail, finish or be deleted.
+                    let task = match task_manager.get(task_id.as_str()) {
+                        Ok(Some(task)) => {
+                            if task.is_failed() {
+                                error!("get task {} failed", task_id);
+                                out_stream_tx
+                                    .send_timeout(
+                                        Err(Status::internal(format!("task {task_id} failed"))),
+                                        super::REQUEST_TIMEOUT,
+                                    )
+                                    .await
+                                    .unwrap_or_else(|err| {
+                                        error!("send task {} failed to stream: {}", task_id, err);
+                                    });
+
+                                return;
+                            }
+
+                            task
+                        }
+                        Ok(None) => {
+                            error!("get task {} not found", task_id);
                             out_stream_tx
                                 .send_timeout(
-                                    Err(Status::internal(format!("task {task_id} failed"))),
+                                    Err(Status::internal(format!("task {task_id} not found"))),
                                     super::REQUEST_TIMEOUT,
                                 )
                                 .await
                                 .unwrap_or_else(|err| {
-                                    error!("send task {} failed to stream: {}", task_id, err);
+                                    error!("send task {} not found to stream: {}", task_id, err);
                                 });
 
                             return;
                         }
+                        Err(err) => {
+                            error!("get task {}: {}", task_id, err);
+                            out_stream_tx
+                                .send_timeout(
+                                    Err(Status::internal(err.to_string())),
+                                    super::REQUEST_TIMEOUT,
+                                )
+                                .await
+                                .unwrap_or_else(|err| {
+                                    error!("send task {} to stream: {}", task_id, err);
+                                });
 
-                        task
-                    }
-                    Ok(None) => {
-                        error!("get task {} not found", task_id);
-                        out_stream_tx
-                            .send_timeout(
-                                Err(Status::internal(format!("task {task_id} not found"))),
-                                super::REQUEST_TIMEOUT,
-                            )
-                            .await
-                            .unwrap_or_else(|err| {
-                                error!("send task {} not found to stream: {}", task_id, err);
-                            });
+                            return;
+                        }
+                    };
 
-                        return;
-                    }
-                    Err(err) => {
-                        error!("get task {}: {}", task_id, err);
-                        out_stream_tx
-                            .send_timeout(
-                                Err(Status::internal(err.to_string())),
-                                super::REQUEST_TIMEOUT,
-                            )
-                            .await
-                            .unwrap_or_else(|err| {
-                                error!("send task {} to stream: {}", task_id, err);
-                            });
-
-                        return;
-                    }
-                };
-
-                loop {
                     // Subscribe to the completion of the in-flight interested pieces
                     // before checking the local storage.
                     let notifiers: Vec<(u32, Arc<Notify>)> = interested_piece_numbers
@@ -1132,10 +1206,21 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
 
                     // Wait for any of the in-flight pieces to complete, or fall back
                     // to the interval for the pieces whose download has not started.
+                    // Return once the stream is closed by the remote.
                     if notifieds.is_empty() {
-                        tokio::time::sleep(DEFAULT_WAIT_FOR_PIECE_FINISHED_INTERVAL).await;
+                        tokio::select! {
+                            _ = out_stream_tx.closed() => {
+                                info!("sync pieces stream is closed");
+                                return;
+                            }
+                            _ = tokio::time::sleep(DEFAULT_WAIT_FOR_PIECE_FINISHED_INTERVAL) => {}
+                        }
                     } else {
                         tokio::select! {
+                            _ = out_stream_tx.closed() => {
+                                info!("sync pieces stream is closed");
+                                return;
+                            }
                             _ = select_all(notifieds.iter_mut().map(|(_, notified)| notified)) => {}
                             _ = tokio::time::sleep(DEFAULT_WAIT_FOR_PIECE_FINISHED_FALLBACK_INTERVAL) => {}
                         }
@@ -1527,6 +1612,7 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
 
                                 if let Err(err) =
                                     verify_file_digest(digest, Path::new(output_path.as_str()))
+                                        .await
                                 {
                                     error!("verify file digest: {}", err);
                                     handle_error(&out_stream_tx, err).await;
@@ -1742,66 +1828,67 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
         let (out_stream_tx, out_stream_rx) = mpsc::channel(128);
         tokio::spawn(
             async move {
-                let task = match persistent_task_manager.get(task_id.as_str()) {
-                    Ok(Some(task)) => {
-                        if task.is_failed() {
-                            error!("get persistent task {} failed", task_id);
+                loop {
+                    // Get the task on every round, since it may fail, finish or be deleted.
+                    let task = match persistent_task_manager.get(task_id.as_str()) {
+                        Ok(Some(task)) => {
+                            if task.is_failed() {
+                                error!("get persistent task {} failed", task_id);
+                                out_stream_tx
+                                    .send_timeout(
+                                        Err(Status::internal(format!(
+                                            "persistent task {task_id} failed"
+                                        ))),
+                                        super::REQUEST_TIMEOUT,
+                                    )
+                                    .await
+                                    .unwrap_or_else(|err| {
+                                        error!(
+                                            "send persistent task {} failed to stream: {}",
+                                            task_id, err
+                                        );
+                                    });
+
+                                return;
+                            }
+
+                            task
+                        }
+                        Ok(None) => {
+                            error!("get persistent task {} not found", task_id);
                             out_stream_tx
                                 .send_timeout(
                                     Err(Status::internal(format!(
-                                        "persistent task {task_id} failed"
+                                        "persistent task {task_id} not found"
                                     ))),
                                     super::REQUEST_TIMEOUT,
                                 )
                                 .await
                                 .unwrap_or_else(|err| {
                                     error!(
-                                        "send persistent task {} failed to stream: {}",
+                                        "send persistent task {} not found to stream: {}",
                                         task_id, err
                                     );
                                 });
 
                             return;
                         }
+                        Err(err) => {
+                            error!("get persistent task {}: {}", task_id, err);
+                            out_stream_tx
+                                .send_timeout(
+                                    Err(Status::internal(err.to_string())),
+                                    super::REQUEST_TIMEOUT,
+                                )
+                                .await
+                                .unwrap_or_else(|err| {
+                                    error!("send persistent task {} to stream: {}", task_id, err);
+                                });
 
-                        task
-                    }
-                    Ok(None) => {
-                        error!("get persistent task {} not found", task_id);
-                        out_stream_tx
-                            .send_timeout(
-                                Err(Status::internal(format!(
-                                    "persistent task {task_id} not found"
-                                ))),
-                                super::REQUEST_TIMEOUT,
-                            )
-                            .await
-                            .unwrap_or_else(|err| {
-                                error!(
-                                    "send persistent task {} not found to stream: {}",
-                                    task_id, err
-                                );
-                            });
+                            return;
+                        }
+                    };
 
-                        return;
-                    }
-                    Err(err) => {
-                        error!("get persistent task {}: {}", task_id, err);
-                        out_stream_tx
-                            .send_timeout(
-                                Err(Status::internal(err.to_string())),
-                                super::REQUEST_TIMEOUT,
-                            )
-                            .await
-                            .unwrap_or_else(|err| {
-                                error!("send persistent task {} to stream: {}", task_id, err);
-                            });
-
-                        return;
-                    }
-                };
-
-                loop {
                     // Subscribe to the completion of the in-flight interested pieces
                     // before checking the local storage.
                     let notifiers: Vec<(u32, Arc<Notify>)> = interested_piece_numbers
@@ -1923,10 +2010,21 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
 
                     // Wait for any of the in-flight pieces to complete, or fall back
                     // to the interval for the pieces whose download has not started.
+                    // Return once the stream is closed by the remote.
                     if notifieds.is_empty() {
-                        tokio::time::sleep(DEFAULT_WAIT_FOR_PIECE_FINISHED_INTERVAL).await;
+                        tokio::select! {
+                            _ = out_stream_tx.closed() => {
+                                info!("sync persistent pieces stream is closed");
+                                return;
+                            }
+                            _ = tokio::time::sleep(DEFAULT_WAIT_FOR_PIECE_FINISHED_INTERVAL) => {}
+                        }
                     } else {
                         tokio::select! {
+                            _ = out_stream_tx.closed() => {
+                                info!("sync persistent pieces stream is closed");
+                                return;
+                            }
                             _ = select_all(notifieds.iter_mut().map(|(_, notified)| notified)) => {}
                             _ = tokio::time::sleep(DEFAULT_WAIT_FOR_PIECE_FINISHED_FALLBACK_INTERVAL) => {}
                         }
@@ -2355,56 +2453,57 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
         let (out_stream_tx, out_stream_rx) = mpsc::channel(128);
         tokio::spawn(
             async move {
-                let task = match persistent_cache_task_manager.get(task_id.as_str()) {
-                    Ok(Some(task)) => {
-                        if task.is_failed() {
-                            error!("get persistent cache task {} failed", task_id);
+                loop {
+                    // Get the task on every round, since it may fail, finish or be deleted.
+                    let task = match persistent_cache_task_manager.get(task_id.as_str()) {
+                        Ok(Some(task)) => {
+                            if task.is_failed() {
+                                error!("get persistent cache task {} failed", task_id);
+                                out_stream_tx
+                                    .send_timeout(
+                                        Err(Status::internal(format!("persistent cache task {task_id} failed"))),
+                                        super::REQUEST_TIMEOUT,
+                                    )
+                                    .await
+                                    .unwrap_or_else(|err| {
+                                        error!("send persistent cache task {} failed to stream: {}", task_id, err);
+                                    });
+
+                                return;
+                            }
+
+                            task
+                        }
+                        Ok(None) => {
+                            error!("get persistent cache task {} not found", task_id);
                             out_stream_tx
                                 .send_timeout(
-                                    Err(Status::internal(format!("persistent cache task {task_id} failed"))),
+                                    Err(Status::internal(format!("persistent cache task {task_id} not found"))),
                                     super::REQUEST_TIMEOUT,
                                 )
                                 .await
                                 .unwrap_or_else(|err| {
-                                    error!("send persistent cache task {} failed to stream: {}", task_id, err);
+                                    error!("send persistent cache task {} not found to stream: {}", task_id, err);
                                 });
 
                             return;
                         }
+                        Err(err) => {
+                            error!("get persistent cache task {}: {}", task_id, err);
+                            out_stream_tx
+                                .send_timeout(
+                                    Err(Status::internal(err.to_string())),
+                                    super::REQUEST_TIMEOUT,
+                                )
+                                .await
+                                .unwrap_or_else(|err| {
+                                    error!("send persistent cache task {} to stream: {}", task_id, err);
+                                });
 
-                        task
-                    }
-                    Ok(None) => {
-                        error!("get persistent cache task {} not found", task_id);
-                        out_stream_tx
-                            .send_timeout(
-                                Err(Status::internal(format!("persistent cache task {task_id} not found"))),
-                                super::REQUEST_TIMEOUT,
-                            )
-                            .await
-                            .unwrap_or_else(|err| {
-                                error!("send persistent cache task {} not found to stream: {}", task_id, err);
-                            });
+                            return;
+                        }
+                    };
 
-                        return;
-                    }
-                    Err(err) => {
-                        error!("get persistent cache task {}: {}", task_id, err);
-                        out_stream_tx
-                            .send_timeout(
-                                Err(Status::internal(err.to_string())),
-                                super::REQUEST_TIMEOUT,
-                            )
-                            .await
-                            .unwrap_or_else(|err| {
-                                error!("send persistent cache task {} to stream: {}", task_id, err);
-                            });
-
-                        return;
-                    }
-                };
-
-                loop {
                     // Subscribe to the completion of the in-flight interested pieces
                     // before checking the local storage.
                     let notifiers: Vec<(u32, Arc<Notify>)> = interested_piece_numbers
@@ -2517,10 +2616,21 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
 
                     // Wait for any of the in-flight pieces to complete, or fall back
                     // to the interval for the pieces whose download has not started.
+                    // Return once the stream is closed by the remote.
                     if notifieds.is_empty() {
-                        tokio::time::sleep(DEFAULT_WAIT_FOR_PIECE_FINISHED_INTERVAL).await;
+                        tokio::select! {
+                            _ = out_stream_tx.closed() => {
+                                info!("sync persistent cache pieces stream is closed");
+                                return;
+                            }
+                            _ = tokio::time::sleep(DEFAULT_WAIT_FOR_PIECE_FINISHED_INTERVAL) => {}
+                        }
                     } else {
                         tokio::select! {
+                            _ = out_stream_tx.closed() => {
+                                info!("sync persistent cache pieces stream is closed");
+                                return;
+                            }
                             _ = select_all(notifieds.iter_mut().map(|(_, notified)| notified)) => {}
                             _ = tokio::time::sleep(DEFAULT_WAIT_FOR_PIECE_FINISHED_FALLBACK_INTERVAL) => {}
                         }
@@ -2545,7 +2655,7 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
         &self,
         _request: Request<DownloadCacheTaskRequest>,
     ) -> Result<Response<Self::DownloadCacheTaskStream>, Status> {
-        todo!();
+        Err(Status::unimplemented("download_cache_task"))
     }
 
     /// Stats the cache task metadata.
@@ -2554,7 +2664,7 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
         &self,
         _request: Request<StatCacheTaskRequest>,
     ) -> Result<Response<CacheTask>, Status> {
-        todo!();
+        Err(Status::unimplemented("stat_cache_task"))
     }
 
     /// Deletes the cache task.
@@ -2563,7 +2673,7 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
         &self,
         _request: Request<DeleteCacheTaskRequest>,
     ) -> Result<Response<()>, Status> {
-        todo!();
+        Err(Status::unimplemented("delete_cache_task"))
     }
 
     /// The stream of the sync cache pieces response.
@@ -2575,7 +2685,7 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
         &self,
         _request: Request<SyncCachePiecesRequest>,
     ) -> Result<Response<Self::SyncCachePiecesStream>, Status> {
-        todo!();
+        Err(Status::unimplemented("sync_cache_pieces"))
     }
 
     /// Downloads the cache piece content for parent.
@@ -2587,7 +2697,7 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
         &self,
         _request: Request<DownloadCachePieceRequest>,
     ) -> Result<Response<DownloadCachePieceResponse>, Status> {
-        todo!();
+        Err(Status::unimplemented("download_cache_piece"))
     }
 }
 
@@ -2702,6 +2812,17 @@ impl DfdaemonUploadClient {
     pub async fn stat_task(&self, request: DfdaemonStatTaskRequest) -> ClientResult<Task> {
         let request = Self::make_request(request);
         let response = self.client.clone().stat_task(request).await?;
+        Ok(response.into_inner())
+    }
+
+    /// Stats the local task metadata.
+    #[instrument(skip_all)]
+    pub async fn stat_local_task(
+        &self,
+        request: StatLocalTaskRequest,
+    ) -> ClientResult<StatLocalTaskResponse> {
+        let request = Self::make_request(request);
+        let response = self.client.clone().stat_local_task(request).await?;
         Ok(response.into_inner())
     }
 

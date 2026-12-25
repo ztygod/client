@@ -46,10 +46,7 @@ use dragonfly_client_core::{
 use dragonfly_client_storage::{metadata, Storage};
 use dragonfly_client_util::{id_generator::IDGenerator, shutdown};
 use std::path::{Path, PathBuf};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, BufReader, SeekFrom};
@@ -59,6 +56,7 @@ use tokio::sync::{
 };
 use tokio::task::JoinSet;
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
+use tokio_util::sync::CancellationToken;
 use tonic::{Request, Status};
 use tracing::{debug, error, info, instrument, warn, Instrument};
 
@@ -1150,7 +1148,7 @@ impl PersistentCacheTask {
 
         // Initialize the interrupt. If download from parent failed with scheduler or download
         // progress, interrupt the collector and return the error.
-        let interrupt = Arc::new(AtomicBool::new(false));
+        let interrupt = CancellationToken::new();
 
         // Initialize the finished pieces.
         let finished_pieces = Arc::new(Mutex::new(Vec::new()));
@@ -1160,13 +1158,21 @@ impl PersistentCacheTask {
         let semaphore = Arc::new(Semaphore::new(
             self.config.download.concurrent_piece_count as usize,
         ));
-        while let Some(collect_piece) = piece_collector_rx.recv().await {
-            if interrupt.load(Ordering::SeqCst) {
-                // If the interrupt is true, break the collector loop.
-                debug!("interrupt the piece collector");
-                drop(piece_collector_rx);
+        loop {
+            // Break the collector loop once the download is interrupted.
+            let collect_piece = tokio::select! {
+                biased;
+                _ = interrupt.cancelled() => {
+                    debug!("interrupt the piece collector");
+                    drop(piece_collector_rx);
+                    break;
+                }
+                collect_piece = piece_collector_rx.recv() => collect_piece,
+            };
+
+            let Some(collect_piece) = collect_piece else {
                 break;
-            }
+            };
 
             async fn download_from_parent(
                 task_id: String,
@@ -1180,7 +1186,7 @@ impl PersistentCacheTask {
                 piece_manager: Arc<super::piece::Piece>,
                 download_progress_tx: Sender<Result<DownloadPersistentCacheTaskResponse, Status>>,
                 in_stream_tx: Sender<AnnouncePersistentCachePeerRequest>,
-                interrupt: Arc<AtomicBool>,
+                interrupt: CancellationToken,
                 finished_pieces: Arc<Mutex<Vec<metadata::Piece>>>,
                 parent_selector: Arc<PersistentCacheParentSelector>,
             ) -> ClientResult<metadata::Piece> {
@@ -1255,13 +1261,13 @@ impl PersistentCacheTask {
                         .await
                         .inspect_err(|err| {
                             error!("read persistent cache piece {} failed: {:?}", piece_id, err);
-                            interrupt.store(true, Ordering::SeqCst);
+                            interrupt.cancel();
                         })?;
 
                     let mut content = vec![0; metadata.length as usize];
                     reader.read_exact(&mut content).await.inspect_err(|err| {
                         error!("read persistent cache piece {} failed: {:?}", piece_id, err);
-                        interrupt.store(true, Ordering::SeqCst);
+                        interrupt.cancel();
                     })?;
 
                     let piece = Piece {
@@ -1294,7 +1300,7 @@ impl PersistentCacheTask {
                             piece_id, err
                         );
 
-                        interrupt.store(true, Ordering::SeqCst);
+                        interrupt.cancel();
                         err
                     })?;
                 } else {
@@ -1320,7 +1326,7 @@ impl PersistentCacheTask {
                             piece_id, err
                         );
 
-                        interrupt.store(true, Ordering::SeqCst);
+                        interrupt.cancel();
                     });
                 }
 
@@ -1347,7 +1353,8 @@ impl PersistentCacheTask {
                             "send DownloadPieceFinishedRequest for piece {} failed: {:?}",
                             piece_id, err
                         );
-                        interrupt.store(true, Ordering::SeqCst);
+
+                        interrupt.cancel();
                     });
 
                 info!(

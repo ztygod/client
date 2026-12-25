@@ -69,7 +69,7 @@ jobs:
           tool: cargo-deb@2.10.0
 
       - name: Install cargo-generate-rpm
-        uses: taiki-e/install-action@ab6895351a88b908e96a4697860d4ffea5e57dbe
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c
         with:
           tool: cargo-generate-rpm@0.16.0
 
@@ -80,12 +80,13 @@ jobs:
 
       - name: Build binaries
         shell: bash
-        run: cargo build --locked --release --bins --workspace --target "$RELEASE_TARGET"
-        env:
-          RELEASE_TARGET: ${{ matrix.target }}
+        run: |
+          cargo build --release --bins --workspace --exclude hdfs --target ${{ matrix.target }}
 
       - name: Verify standard binaries do not link libfabric
         shell: bash
+        env:
+          RELEASE_TARGET: ${{ matrix.target }}
         run: |
           for name in dfget dfdaemon dfcache dfstore dfctl dfinit; do
             binary="target/$RELEASE_TARGET/release/$name"
@@ -95,8 +96,6 @@ jobs:
               exit 1
             fi
           done
-        env:
-          RELEASE_TARGET: ${{ matrix.target }}
 
       - name: Build archive client(DEB)
         shell: bash

@@ -47,6 +47,9 @@ pub mod opencsg;
 /// The max idle connections per host.
 const POOL_MAX_IDLE_PER_HOST: usize = 1024;
 
+/// The default timeout for connecting to the server.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The keep alive interval for TCP connection.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -423,6 +426,7 @@ impl BackendFactory {
                 enable_cache_temporary_redirect,
                 cache_temporary_redirect_ttl,
                 self.config.backend.enable_hickory_dns,
+                self.config.backend.load_rustls_client_config()?,
             )?),
         );
         info!("load [http] builtin backend");
@@ -436,6 +440,7 @@ impl BackendFactory {
                 enable_cache_temporary_redirect,
                 cache_temporary_redirect_ttl,
                 self.config.backend.enable_hickory_dns,
+                self.config.backend.load_rustls_client_config()?,
             )?),
         );
         info!("load [https] builtin backend");
@@ -562,7 +567,10 @@ impl BackendFactory {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::type_complexity)]
+
     use super::*;
+    use dragonfly_client_util::tls::install_crypto_provider;
     use tempfile::tempdir;
 
     const BUILTIN_SCHEMES: [&str; 12] = [
@@ -655,6 +663,49 @@ mod tests {
         let err_msg = err.to_string();
         assert!(err_msg.starts_with("PluginError cause:"));
         assert!(err_msg.contains(&lib_path.display().to_string()));
+    }
+
+    #[test]
+    fn new_loads_backend_tls_config_when_verification_is_enabled() {
+        install_crypto_provider().unwrap();
+
+        let dir = tempdir().unwrap();
+        let valid_ca_path = dir.path().join("ca.pem");
+        let valid_pem = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+            .unwrap()
+            .serialize_pem()
+            .unwrap();
+        fs::write(&valid_ca_path, valid_pem).unwrap();
+
+        let empty_ca_path = dir.path().join("empty.pem");
+        fs::write(&empty_ca_path, b"").unwrap();
+
+        let missing_ca_path = dir.path().join("missing.pem");
+
+        let test_cases: Vec<(bool, Option<PathBuf>, fn(Result<BackendFactory>))> = vec![
+            (true, Some(missing_ca_path.clone()), |result| {
+                assert!(result.is_ok());
+            }),
+            (false, Some(valid_ca_path), |result| {
+                assert!(result.is_ok());
+            }),
+            (false, Some(empty_ca_path), |result| {
+                assert!(matches!(
+                    result,
+                    Err(Error::ExternalError(err)) if err.etype == ErrorType::CertificateError
+                ));
+            }),
+            (false, Some(missing_ca_path), |result| {
+                assert!(matches!(result, Err(Error::IO(_))));
+            }),
+        ];
+
+        for (insecure_skip_verify, ca_cert, expect) in test_cases {
+            let mut config = Config::default();
+            config.backend.insecure_skip_verify = insecure_skip_verify;
+            config.backend.ca_cert = ca_cert;
+            expect(BackendFactory::new(Arc::new(config), None));
+        }
     }
 
     #[test]

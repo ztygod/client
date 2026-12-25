@@ -15,18 +15,16 @@
  */
 
 use bytesize::ByteSize;
-use dragonfly_client_core::{
-    error::{ErrorType, OrErr},
-    Result,
-};
-use dragonfly_client_util::{
-    http::basic_auth,
-    http::query_params::default_proxy_rule_filtered_query_params,
-    ratelimiter::bbr::BBRConfig,
-    tls::{generate_ca_cert_from_pem, generate_cert_from_pem},
+use dragonfly_client_core::error::{ErrorType, ExternalError, OrErr};
+use dragonfly_client_core::Result;
+use dragonfly_client_util::http::basic_auth;
+use dragonfly_client_util::http::query_params::default_proxy_rule_filtered_query_params;
+use dragonfly_client_util::ratelimiter::bbr::BBRConfig;
+use dragonfly_client_util::tls::{
+    generate_ca_cert_from_pem, generate_cert_from_pem, load_rustls_client_config,
 };
 use local_ip_address::{local_ip, local_ipv6};
-use rcgen::CertifiedKey;
+use rcgen::Certificate;
 use regex::Regex;
 use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
@@ -91,6 +89,17 @@ pub fn default_download_request_buffer_size() -> usize {
 #[inline]
 fn default_host_hostname() -> String {
     hostname::get().unwrap().to_string_lossy().to_string()
+}
+
+/// Deserializes the hostname, treating `null` and the empty string like a missing field so
+/// that they fall back to the default, as `serde(default)` alone only covers missing fields.
+fn deserialize_host_hostname<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?
+        .filter(|hostname| !hostname.is_empty())
+        .unwrap_or_else(default_host_hostname))
 }
 
 /// Returns the default plugin directory for dfdaemon.
@@ -223,6 +232,12 @@ fn default_backend_enable_hickory_dns() -> bool {
     true
 }
 
+/// Returns the default value for skipping backend TLS server certificate verification.
+#[inline]
+fn default_backend_insecure_skip_verify() -> bool {
+    false
+}
+
 /// Returns the default max count of schedule.
 #[inline]
 fn default_download_max_schedule_count() -> u32 {
@@ -233,6 +248,17 @@ fn default_download_max_schedule_count() -> u32 {
 #[inline]
 fn default_tracing_path() -> Option<PathBuf> {
     Some(PathBuf::from("/v1/traces"))
+}
+
+/// Deserializes the tracing path, treating `null` like a missing field so that it falls back
+/// to the default instead of clearing it.
+fn deserialize_tracing_path<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<PathBuf>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<PathBuf>::deserialize(deserializer)?.or_else(default_tracing_path))
 }
 
 /// Returns the default interval to announce peer to the scheduler.
@@ -340,6 +366,22 @@ fn default_gc_policy_disk_threshold() -> ByteSize {
     ByteSize::default()
 }
 
+/// Deserializes the disk threshold, treating `null` like a missing field so that it falls
+/// back to the default, which `bytesize_serde` alone rejects.
+fn deserialize_gc_policy_disk_threshold<'de, D>(
+    deserializer: D,
+) -> std::result::Result<ByteSize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct Wrapper(#[serde(with = "bytesize_serde")] ByteSize);
+
+    Ok(Option::<Wrapper>::deserialize(deserializer)?
+        .map(|Wrapper(disk_threshold)| disk_threshold)
+        .unwrap_or_else(default_gc_policy_disk_threshold))
+}
+
 /// Returns the default high threshold percent of the disk usage.
 #[inline]
 fn default_gc_policy_disk_high_threshold_percent() -> u8 {
@@ -402,7 +444,10 @@ pub struct Host {
     pub location: Option<String>,
 
     /// The hostname of the host.
-    #[serde(default = "default_host_hostname")]
+    #[serde(
+        default = "default_host_hostname",
+        deserialize_with = "deserialize_host_hostname"
+    )]
     pub hostname: String,
 
     /// The advertise ip of the host.
@@ -1119,7 +1164,7 @@ pub struct Storage {
     /// Larger buffers improve write throughput by batching disk I/O operations and reducing
     /// system call overhead, but consume more memory. Smaller buffers reduce memory usage
     /// but may degrade write performance due to frequent I/O operations.
-    /// Default is 4MiB. Adjust based on your disk type (SSD vs HDD) and available memory.
+    /// Default is 2MiB. Adjust based on your disk type (SSD vs HDD) and available memory.
     #[serde(default = "default_storage_write_buffer_size")]
     pub write_buffer_size: usize,
 
@@ -1127,7 +1172,7 @@ pub struct Storage {
     /// Larger buffers improve read throughput by reducing I/O system calls and better
     /// utilizing disk sequential read performance, but increase memory consumption.
     /// Smaller buffers reduce memory footprint but may cause more frequent I/O operations.
-    /// Default is 1MiB. Tune based on your access patterns and memory constraints.
+    /// Default is 2MiB. Tune based on your access patterns and memory constraints.
     #[serde(default = "default_storage_read_buffer_size")]
     pub read_buffer_size: usize,
 
@@ -1235,7 +1280,8 @@ pub struct Policy {
     /// This allows dfdaemon to effectively manage a logical portion of the disk for its cache,
     /// rather than always considering the entire disk volume.
     #[serde(
-        with = "bytesize_serde",
+        serialize_with = "bytesize_serde::serialize",
+        deserialize_with = "deserialize_gc_policy_disk_threshold",
         default = "default_gc_policy_disk_threshold",
         alias = "distThreshold"
     )]
@@ -1383,7 +1429,7 @@ impl Default for ProxyServer {
 /// Implement ProxyServer.
 impl ProxyServer {
     /// Load the cert.
-    pub fn load_cert(&self) -> Result<Option<CertifiedKey>> {
+    pub fn load_cert(&self) -> Result<Option<Certificate>> {
         if let (Some(server_ca_cert_path), Some(server_ca_key_path)) =
             (self.ca_cert.clone(), self.ca_key.clone())
         {
@@ -1404,16 +1450,15 @@ impl ProxyServer {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SchedulingPolicy {
-    /// Auto downloads through the scheduler unless the content length is smaller
-    /// than the minimum piece length, in which case it downloads from the source
-    /// directly, skipping the scheduler.
+    /// Auto downloads through the scheduler unless the content length or the range
+    /// length is less than or equal to 16MiB, in which case it downloads from the
+    /// source directly, skipping the scheduler.
     #[default]
     Auto,
 
-    /// Always downloads through the scheduler even if the content length is smaller
-    /// than the minimum piece length, so that the peer announces the task to the
-    /// scheduler and other peers can discover it as a parent. It is useful for
-    /// sharing small artifacts, such as OCI image manifests.
+    /// Always downloads through the scheduler even for small files, so that the peer
+    /// announces the task to the scheduler and other peers can discover it as a
+    /// parent. It is useful for sharing small artifacts, such as OCI image manifests.
     Always,
 }
 
@@ -1527,6 +1572,18 @@ impl RegistryMirror {
     }
 }
 
+/// The manifest tag cache configuration for the proxy. The proxy responds to the HEAD
+/// request for the manifest referenced by the tag with the image manifest in the scheduler
+/// first. If the scheduler does not have it, the proxy resolves the tag by the registry and
+/// announces the image manifest to the scheduler. The scheduler keeps the image manifest
+/// until the ttl of its cache expires.
+#[derive(Debug, Clone, Default, Validate, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ManifestTagCache {
+    /// Indicates whether to enable the manifest tag cache.
+    pub enable: bool,
+}
+
 /// The proxy configuration for dfdaemon.
 #[derive(Debug, Clone, Validate, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -1539,6 +1596,9 @@ pub struct Proxy {
 
     /// The implementation of the registry mirror in the proxy.
     pub registry_mirror: RegistryMirror,
+
+    /// The manifest tag cache in the proxy.
+    pub manifest_tag_cache: ManifestTagCache,
 
     /// Indicates whether to prevent fallback to source downloads when a download fails.
     pub disable_back_to_source: bool,
@@ -1557,7 +1617,7 @@ pub struct Proxy {
     /// Specifies the buffer size for reading piece data from disk.
     /// Larger buffers can improve throughput for sequential reads but consume more memory.
     /// Smaller buffers reduce memory usage but may increase I/O overhead.
-    /// Default value is 1MiB. Adjust based on your disk I/O characteristics and memory constraints.
+    /// Default value is 2MiB. Adjust based on your disk I/O characteristics and memory constraints.
     #[serde(default = "default_proxy_read_buffer_size")]
     pub read_buffer_size: usize,
 }
@@ -1569,6 +1629,7 @@ impl Default for Proxy {
             server: ProxyServer::default(),
             rules: None,
             registry_mirror: RegistryMirror::default(),
+            manifest_tag_cache: ManifestTagCache::default(),
             disable_back_to_source: false,
             prefetch: false,
             prefetch_bandwidth_limit: default_proxy_prefetch_bandwidth_limit(),
@@ -1698,7 +1759,10 @@ pub struct Tracing {
 
     /// The path to report tracing log, example: "/v1/traces" if the protocol is "http" or
     /// "https".
-    #[serde(default = "default_tracing_path")]
+    #[serde(
+        default = "default_tracing_path",
+        deserialize_with = "deserialize_tracing_path"
+    )]
     pub path: Option<PathBuf>,
 
     /// The headers to report tracing log.
@@ -1779,6 +1843,18 @@ pub struct Backend {
         rename = "enableHickoryDNS"
     )]
     pub enable_hickory_dns: bool,
+
+    /// Indicates whether to skip verifying the server certificate of the backend.
+    ///
+    /// When set to `false` (default), the server certificate is verified against the
+    /// native root certificates and optional `ca_cert`.
+    #[serde(default = "default_backend_insecure_skip_verify")]
+    pub insecure_skip_verify: bool,
+
+    /// The root CA cert path with PEM format for the backend, trusted in addition
+    /// to the native root certificates. It is only used when `insecure_skip_verify`
+    /// is `false`.
+    pub ca_cert: Option<PathBuf>,
 }
 
 /// Implement Default for Backend.
@@ -1793,7 +1869,34 @@ impl Default for Backend {
             put_chunk_size: default_backend_put_chunk_size(),
             put_timeout: default_backend_put_timeout(),
             enable_hickory_dns: default_backend_enable_hickory_dns(),
+            insecure_skip_verify: default_backend_insecure_skip_verify(),
+            ca_cert: None,
         }
+    }
+}
+
+/// Implements Backend.
+impl Backend {
+    /// Loads the rustls client config when server certificate verification is enabled.
+    pub fn load_rustls_client_config(&self) -> Result<Option<rustls::ClientConfig>> {
+        if self.insecure_skip_verify {
+            return Ok(None);
+        }
+
+        let ca_certs = match &self.ca_cert {
+            Some(ca_cert_path) => {
+                let certs = generate_cert_from_pem(ca_cert_path)?;
+                if certs.is_empty() {
+                    return Err(ExternalError::new(ErrorType::CertificateError)
+                        .with_context("no certificates found in CA cert file")
+                        .into());
+                }
+                certs
+            }
+            None => Vec::new(),
+        };
+
+        Ok(Some(load_rustls_client_config(ca_certs)?))
     }
 }
 
@@ -1967,6 +2070,7 @@ mod tests {
     use super::*;
     use dragonfly_api::common::v2::SchedulingPolicy as ApiSchedulingPolicy;
     use dragonfly_client_core::Error;
+    use dragonfly_client_util::tls::install_crypto_provider;
     use tempfile::NamedTempFile;
     use validator::ValidationErrors;
 
@@ -2011,6 +2115,21 @@ mod tests {
         assert_eq!(host.hostname, "host1");
         assert_eq!(host.ip, Some(Ipv4Addr::LOCALHOST.into()));
         assert_eq!(host.scheduler_cluster_id, Some(2));
+    }
+
+    #[test]
+    fn host_hostname_falls_back_to_default_when_null_or_empty() {
+        let test_cases = vec![
+            (r#"{}"#, default_host_hostname()),
+            (r#"{"hostname": null}"#, default_host_hostname()),
+            (r#"{"hostname": ""}"#, default_host_hostname()),
+            (r#"{"hostname": "host1"}"#, "host1".to_string()),
+        ];
+
+        for (json, expected) in test_cases {
+            let host: Host = serde_json::from_str(json).unwrap();
+            assert_eq!(host.hostname, expected);
+        }
     }
 
     #[test]
@@ -2685,6 +2804,9 @@ mod tests {
                     assert_eq!(gc.policy.disk_low_threshold_percent, 70);
                 },
             ),
+            (r#"{"policy": {"diskThreshold": null}}"#, |gc| {
+                assert_eq!(gc.policy.disk_threshold, ByteSize::default());
+            }),
             ("{}", |gc| {
                 assert_eq!(gc.interval, Duration::from_secs(900));
                 assert_eq!(gc.policy.task_ttl, Duration::from_secs(2_592_000));
@@ -2794,6 +2916,9 @@ mod tests {
                         "addr": "https://mirror.example.com",
                         "cert": "/path/to/cert.pem"
                     },
+                    "manifestTagCache": {
+                        "enable": true
+                    },
                     "disableBackToSource": true,
                     "prefetch": true,
                     "prefetchBandwidthLimit": "1GB",
@@ -2831,6 +2956,7 @@ mod tests {
                         proxy.registry_mirror.cert,
                         Some(PathBuf::from("/path/to/cert.pem"))
                     );
+                    assert!(proxy.manifest_tag_cache.enable);
                     assert!(proxy.disable_back_to_source);
                     assert!(proxy.prefetch);
                     assert_eq!(proxy.prefetch_bandwidth_limit, ByteSize::gb(1));
@@ -2848,6 +2974,7 @@ mod tests {
                 assert_eq!(proxy.registry_mirror.addr, "https://index.docker.io");
                 assert!(proxy.registry_mirror.cert.is_none());
                 assert!(proxy.registry_mirror.enable_task_id_based_blob_digest);
+                assert!(!proxy.manifest_tag_cache.enable);
                 assert!(!proxy.disable_back_to_source);
                 assert!(!proxy.prefetch);
                 assert_eq!(proxy.prefetch_bandwidth_limit, ByteSize::gb(10));
@@ -2880,6 +3007,9 @@ mod tests {
                     assert!(tracing.headers.contains_key("X-Custom-Header"));
                 },
             ),
+            (r#"{"path": null}"#, |tracing| {
+                assert_eq!(tracing.path, Some(PathBuf::from("/v1/traces")));
+            }),
             ("{}", |tracing| {
                 assert!(tracing.protocol.is_none());
                 assert!(tracing.endpoint.is_none());
@@ -2934,7 +3064,9 @@ mod tests {
                     "putConcurrentChunkCount": 2,
                     "putChunkSize": "2mib",
                     "putTimeout": "1m",
-                    "enableHickoryDNS": false
+                    "enableHickoryDNS": false,
+                    "insecureSkipVerify": true,
+                    "caCert": "/etc/ssl/certs/ca.crt"
                 }"#,
                 |backend| {
                     assert_eq!(
@@ -2955,6 +3087,11 @@ mod tests {
                     assert_eq!(backend.put_chunk_size, ByteSize::mib(2));
                     assert_eq!(backend.put_timeout, Duration::from_secs(60));
                     assert!(!backend.enable_hickory_dns);
+                    assert!(backend.insecure_skip_verify);
+                    assert_eq!(
+                        backend.ca_cert,
+                        Some(PathBuf::from("/etc/ssl/certs/ca.crt"))
+                    );
                 },
             ),
             ("{}", |backend| {
@@ -2969,12 +3106,62 @@ mod tests {
                 assert_eq!(backend.put_chunk_size, ByteSize::mib(8));
                 assert_eq!(backend.put_timeout, Duration::from_secs(900));
                 assert!(backend.enable_hickory_dns);
+                assert!(!backend.insecure_skip_verify);
+                assert!(backend.ca_cert.is_none());
             }),
         ];
 
         for (json, expect) in test_cases {
             let backend: Backend = serde_json::from_str(json).unwrap();
             expect(&backend);
+        }
+    }
+
+    #[test]
+    fn backend_load_rustls_client_config_verifies_when_enabled() {
+        install_crypto_provider().unwrap();
+
+        let valid_pem = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+            .unwrap()
+            .serialize_pem()
+            .unwrap();
+        let valid_file = NamedTempFile::new().unwrap();
+        std::fs::write(valid_file.path(), valid_pem).unwrap();
+
+        let empty_file = NamedTempFile::new().unwrap();
+        let missing_path = PathBuf::from("/nonexistent/dragonfly-backend-ca.pem");
+
+        let test_cases: Vec<(
+            bool,
+            Option<PathBuf>,
+            fn(Result<Option<rustls::ClientConfig>>),
+        )> = vec![
+            (true, None, |result| assert!(result.unwrap().is_none())),
+            (true, Some(missing_path.clone()), |result| {
+                assert!(result.unwrap().is_none());
+            }),
+            (false, None, |result| assert!(result.unwrap().is_some())),
+            (false, Some(valid_file.path().to_path_buf()), |result| {
+                assert!(result.unwrap().is_some());
+            }),
+            (false, Some(empty_file.path().to_path_buf()), |result| {
+                assert!(matches!(
+                    result,
+                    Err(Error::ExternalError(err)) if err.etype == ErrorType::CertificateError
+                ));
+            }),
+            (false, Some(missing_path), |result| {
+                assert!(matches!(result, Err(Error::IO(_))));
+            }),
+        ];
+
+        for (insecure_skip_verify, ca_cert, expect) in test_cases {
+            let backend = Backend {
+                insecure_skip_verify,
+                ca_cert,
+                ..Default::default()
+            };
+            expect(backend.load_rustls_client_config());
         }
     }
 

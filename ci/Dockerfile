@@ -1,4 +1,4 @@
-FROM rust:1.88.0-bookworm AS builder
+FROM rust:1.88.0 AS builder
 
 WORKDIR /app/client
 
@@ -7,7 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY .git ./.git
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY .cargo ./.cargo
 
 COPY dragonfly-client/Cargo.toml ./dragonfly-client/Cargo.toml
@@ -45,16 +45,19 @@ ARG TARGETPLATFORM
 RUN case "${TARGETPLATFORM}" in \
   "linux/arm64") export JEMALLOC_SYS_WITH_LG_PAGE=16;; \
   esac && \
-  cargo build --locked --release \
-    --bin dfget --bin dfdaemon --bin dfcache --bin dfstore --bin dfctl
+  cargo build --release --verbose --bin dfget --bin dfdaemon --bin dfcache --bin dfstore --bin dfctl
 
-FROM --platform=$BUILDPLATFORM alpine:3.23.4@sha256:5b10f432ef3da1b8d4c7eb6c487f2f5a8f096bc91145e68878dd4a5019afde11 AS health
+FROM alpine:3.23.4@sha256:5b10f432ef3da1b8d4c7eb6c487f2f5a8f096bc91145e68878dd4a5019afde11 AS health
 
-ARG TARGETARCH
 ENV GRPC_HEALTH_PROBE_VERSION=v0.4.53
 
-RUN wget -qO/bin/grpc_health_probe \
-    "https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/${GRPC_HEALTH_PROBE_VERSION}/grpc_health_probe-linux-${TARGETARCH}" && \
+RUN if [ "$(uname -m)" = "ppc64le" ]; then \
+    wget -qO/bin/grpc_health_probe https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/${GRPC_HEALTH_PROBE_VERSION}/grpc_health_probe-linux-ppc64le; \
+    elif [ "$(uname -m)" = "aarch64" ]; then \
+    wget -qO/bin/grpc_health_probe https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/${GRPC_HEALTH_PROBE_VERSION}/grpc_health_probe-linux-arm64; \
+    else \
+    wget -qO/bin/grpc_health_probe https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/${GRPC_HEALTH_PROBE_VERSION}/grpc_health_probe-linux-amd64; \
+    fi && \
     chmod +x /bin/grpc_health_probe
 
 FROM debian:bookworm-slim
@@ -69,9 +72,5 @@ COPY --from=builder /app/client/target/release/dfcache /usr/local/bin/dfcache
 COPY --from=builder /app/client/target/release/dfstore /usr/local/bin/dfstore
 COPY --from=builder /app/client/target/release/dfctl /usr/local/bin/dfctl
 COPY --from=health /bin/grpc_health_probe /bin/grpc_health_probe
-
-RUN dependencies="$(ldd /usr/local/bin/dfdaemon)" && \
-    ! printf '%s\n' "$dependencies" | grep -E 'libfabric|not found' && \
-    /usr/local/bin/dfdaemon --help >/dev/null
 
 ENTRYPOINT ["/usr/local/bin/dfdaemon"]

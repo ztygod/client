@@ -34,7 +34,7 @@
 //!
 //! # Features
 //!
-//! - **Connection Pooling**: Maintains a pool of HTTP clients for concurrent downloads.
+//! - **Connection Pooling**: Reuses one connection pool, with one connection per in-flight request.
 //! - **Automatic Retries**: Uses exponential backoff for transient failures.
 //! - **307 Redirect Caching**: Caches temporary redirects to reduce round trips to origin servers.
 //! - **Custom Headers**: Supports custom request headers configured in dfdaemon config.
@@ -47,16 +47,17 @@
 
 use crate::{
     empty_body, Backend, Body, ExistsRequest, GetRequest, GetResponse, PutRequest, PutResponse,
-    StatRequest, StatResponse, DEFAULT_USER_AGENT, KEEP_ALIVE_INTERVAL, POOL_MAX_IDLE_PER_HOST,
+    StatRequest, StatResponse, DEFAULT_CONNECT_TIMEOUT, DEFAULT_USER_AGENT, KEEP_ALIVE_INTERVAL,
+    POOL_MAX_IDLE_PER_HOST,
 };
 use async_trait::async_trait;
-use dashmap::{mapref::entry::Entry, DashMap};
 use dragonfly_api::common::v2::Range;
 use dragonfly_client_core::{
     error::{ErrorType, OrErr},
     Error, Result,
 };
-use dragonfly_client_util::{http::validate_ranged_response, tls::NoVerifier};
+use dragonfly_client_util::http::validate_ranged_response;
+use dragonfly_client_util::tls::NoVerifier;
 use futures::{StreamExt, TryStreamExt};
 use http::header::{
     HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_RANGE, LOCATION, RANGE, TRANSFER_ENCODING,
@@ -102,8 +103,9 @@ pub struct HTTP {
     /// The scheme of the HTTP backend.
     scheme: String,
 
-    /// A pool of reqwest clients (each has its own connection pool).
-    clients: Arc<DashMap<usize, ClientWithMiddleware>>,
+    /// The reqwest client. Over HTTP/1.1 each in-flight request holds its own connection,
+    /// so concurrent requests to an origin open multiple TCP connections from one pool.
+    client: ClientWithMiddleware,
 
     /// The custom request headers configurated in the dfdaemon config,
     /// which will insert to the each request if original header is not already set.
@@ -132,13 +134,12 @@ pub struct HTTP {
 
 /// Implements the http interface.
 impl HTTP {
-    /// The maximum number of connections per address.
-    const MAX_CONNECTIONS_PER_ADDRESS: usize = 32;
-
     /// The default capacity for temporary redirect cache.
     const DEFAULT_CACHE_TEMPORARY_REDIRECT_CAPACITY: usize = 1000;
 
-    /// Create a new HTTP backend.
+    /// Creates a new HTTP backend.
+    ///
+    /// If `tls_client_config` is `None`, server certificate verification is skipped.
     pub fn new(
         scheme: &str,
         request_header: Option<HashMap<String, String>>,
@@ -146,7 +147,16 @@ impl HTTP {
         enable_cache_temporary_redirect: bool,
         cache_temporary_redirect_ttl: Duration,
         enable_hickory_dns: bool,
+        tls_client_config: Option<rustls::ClientConfig>,
     ) -> Result<HTTP> {
+        // Use the given TLS client config, or skip server certificate verification by default.
+        let tls_client_config = tls_client_config.unwrap_or_else(|| {
+            rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(NoVerifier::new())
+                .with_no_client_auth()
+        });
+
         // Disable automatic compression to prevent double-decompression issues.
         //
         // Problem scenario:
@@ -158,53 +168,38 @@ impl HTTP {
         //
         // Solution: Disable all compression formats (gzip, brotli, zstd, deflate) to ensure
         // we receive and store uncompressed content, eliminating the double-decompression issue.
-        let make_reqwest_client = || -> Result<ClientWithMiddleware> {
-            // Default TLS client config with no validation.
-            let client_config_builder = rustls::ClientConfig::builder()
-                .dangerous()
-                .with_custom_certificate_verifier(NoVerifier::new())
-                .with_no_client_auth();
+        let client = reqwest::Client::builder()
+            // Disable automatic compression to prevent double-decompression issues.
+            .no_gzip()
+            .no_brotli()
+            .no_zstd()
+            .no_deflate()
+            .http1_only()
+            .hickory_dns(enable_hickory_dns)
+            .use_preconfigured_tls(tls_client_config)
+            .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .tcp_keepalive(KEEP_ALIVE_INTERVAL)
+            .tcp_nodelay(true)
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if enable_cache_temporary_redirect
+                    && attempt.status() == reqwest::StatusCode::TEMPORARY_REDIRECT
+                {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            })) // Disable automatic redirects when status is 307.
+            .build()?;
 
-            let client = reqwest::Client::builder()
-                // Disable automatic compression to prevent double-decompression issues.
-                .no_gzip()
-                .no_brotli()
-                .no_zstd()
-                .no_deflate()
-                .http1_only()
-                .hickory_dns(enable_hickory_dns)
-                .use_preconfigured_tls(client_config_builder)
-                .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
-                .tcp_keepalive(KEEP_ALIVE_INTERVAL)
-                .tcp_nodelay(true)
-                .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                    if enable_cache_temporary_redirect
-                        && attempt.status() == reqwest::StatusCode::TEMPORARY_REDIRECT
-                    {
-                        attempt.stop()
-                    } else {
-                        attempt.follow()
-                    }
-                })) // Disable automatic redirects when status is 307.
-                .build()?;
-
-            let retry_policy = ExponentialBackoff::builder().build_with_max_retries(max_retries);
-            let client = ClientBuilder::new(client)
-                .with(RetryTransientMiddleware::new_with_policy(retry_policy))
-                .build();
-
-            Ok(client)
-        };
-
-        let clients = DashMap::with_capacity(Self::MAX_CONNECTIONS_PER_ADDRESS);
-        for i in 0..Self::MAX_CONNECTIONS_PER_ADDRESS {
-            let client = make_reqwest_client()?;
-            clients.insert(i, client);
-        }
+        let retry_policy = ExponentialBackoff::builder().build_with_max_retries(max_retries);
+        let client = ClientBuilder::new(client)
+            .with(RetryTransientMiddleware::new_with_policy(retry_policy))
+            .build();
 
         Ok(Self {
             scheme: scheme.to_string(),
-            clients: Arc::new(clients),
+            client,
             request_header,
             max_retries,
             temporary_redirects: Arc::new(Mutex::new(LruCache::new(
@@ -252,6 +247,7 @@ impl HTTP {
                     .hickory_dns(enable_hickory_dns)
                     .use_preconfigured_tls(client_config_builder)
                     .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+                    .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
                     .tcp_keepalive(KEEP_ALIVE_INTERVAL)
                     .tcp_nodelay(true)
                     .redirect(reqwest::redirect::Policy::custom({
@@ -276,14 +272,8 @@ impl HTTP {
 
                 Ok(client)
             }
-            // Default TLS client config with no validation.
-            None => match self
-                .clients
-                .entry(fastrand::usize(..Self::MAX_CONNECTIONS_PER_ADDRESS))
-            {
-                Entry::Occupied(o) => Ok(o.get().clone()),
-                Entry::Vacant(_) => Err(Error::Unknown("reqwest client not found".to_string())),
-            },
+            // Use the HTTP client with the configured backend TLS settings.
+            None => Ok(self.client.clone()),
         }
     }
 
@@ -408,8 +398,10 @@ impl Backend for HTTP {
             }),
         )?;
 
-        // Check if we have a cached temporary redirect for this URL.
-        let (request_url, request_header) =
+        // Request the cached temporary redirect for this URL if exists. If it is rejected with a
+        // client error other than 416, e.g. its signed URL has expired, remove it from the
+        // cache and request the URL itself.
+        let (request_url, request_header, redirect_result) =
             match self.get_temporary_redirect_url(&request.url).await {
                 Some(redirect_url) => {
                     let mut redirect_headers = request_header.clone();
@@ -419,23 +411,48 @@ impl Backend for HTTP {
                         &request.url.parse()?,
                     );
 
-                    (redirect_url, redirect_headers)
+                    let redirect_result = self
+                        .client(request.client_cert.clone(), self.enable_hickory_dns)?
+                        .get(&redirect_url)
+                        .headers(redirect_headers.clone())
+                        .timeout(request.timeout)
+                        .send()
+                        .await;
+                    if redirect_result.as_ref().is_ok_and(|response| {
+                        response.status().is_client_error()
+                            && response.status() != reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+                    }) {
+                        debug!(
+                            "stat request got rejected by cached temporary redirect {} {}",
+                            request.task_id, redirect_url
+                        );
+
+                        self.temporary_redirects.lock().await.pop(&request.url);
+                        (request.url.clone(), request_header, None)
+                    } else {
+                        (redirect_url, redirect_headers, Some(redirect_result))
+                    }
                 }
-                None => (request.url.clone(), request_header),
+                None => (request.url.clone(), request_header, None),
             };
 
         // The signature in the signed URL generated by the object storage client will include
         // the request method. Therefore, the signed URL of the GET method cannot be requested
         // through the HEAD method. Use GET request to replace of HEAD request
         // to get header and status code.
-        let response = match self
-            .client(request.client_cert.clone(), self.enable_hickory_dns)?
-            .get(&request_url)
-            .headers(request_header.clone())
-            .timeout(request.timeout)
-            .send()
-            .await
-        {
+        let result = match redirect_result {
+            Some(redirect_result) => redirect_result,
+            None => {
+                self.client(request.client_cert.clone(), self.enable_hickory_dns)?
+                    .get(&request_url)
+                    .headers(request_header.clone())
+                    .timeout(request.timeout)
+                    .send()
+                    .await
+            }
+        };
+
+        let response = match result {
             Ok(response) if response.status() == reqwest::StatusCode::TEMPORARY_REDIRECT => {
                 if let Some(location) = response.headers().get(LOCATION) {
                     let location = location.to_str().or_err(ErrorType::ParseError)?;
@@ -673,8 +690,10 @@ impl Backend for HTTP {
         // Make the custom request headers.
         self.make_request_headers(&mut request_header, request.range)?;
 
-        // Check if we have a cached temporary redirect for this URL.
-        let (request_url, request_header) =
+        // Request the cached temporary redirect for this URL if exists. If it is rejected with a
+        // client error other than 416, e.g. its signed URL has expired, remove it from the
+        // cache and request the URL itself.
+        let (request_url, request_header, redirect_result) =
             match self.get_temporary_redirect_url(&request.url).await {
                 Some(redirect_url) => {
                     let mut redirect_headers = request_header.clone();
@@ -684,19 +703,44 @@ impl Backend for HTTP {
                         &request.url.parse()?,
                     );
 
-                    (redirect_url, redirect_headers)
+                    let redirect_result = self
+                        .client(request.client_cert.clone(), self.enable_hickory_dns)?
+                        .get(&redirect_url)
+                        .headers(redirect_headers.clone())
+                        .timeout(request.timeout)
+                        .send()
+                        .await;
+                    if redirect_result.as_ref().is_ok_and(|response| {
+                        response.status().is_client_error()
+                            && response.status() != reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+                    }) {
+                        debug!(
+                            "get request got rejected by cached temporary redirect {} {} {}",
+                            request.task_id, request.piece_id, redirect_url
+                        );
+
+                        self.temporary_redirects.lock().await.pop(&request.url);
+                        (request.url.clone(), request_header, None)
+                    } else {
+                        (redirect_url, redirect_headers, Some(redirect_result))
+                    }
                 }
-                None => (request.url.clone(), request_header),
+                None => (request.url.clone(), request_header, None),
             };
 
-        let mut response = match self
-            .client(request.client_cert.clone(), self.enable_hickory_dns)?
-            .get(&request_url)
-            .headers(request_header.clone())
-            .timeout(request.timeout)
-            .send()
-            .await
-        {
+        let result = match redirect_result {
+            Some(redirect_result) => redirect_result,
+            None => {
+                self.client(request.client_cert.clone(), self.enable_hickory_dns)?
+                    .get(&request_url)
+                    .headers(request_header.clone())
+                    .timeout(request.timeout)
+                    .send()
+                    .await
+            }
+        };
+
+        let mut response = match result {
             Ok(response) => response,
             Err(err) => {
                 error!(
@@ -930,11 +974,14 @@ mod tests {
 
     use super::*;
     use dragonfly_client_util::tls::{
-        install_crypto_provider, load_certs_from_pem, load_key_from_pem,
+        install_crypto_provider, load_certs_from_pem, load_key_from_pem, load_rustls_client_config,
     };
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use reqwest::StatusCode;
-    use tokio::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpSocket, TcpStream};
+    use tokio::sync::Barrier;
     use tokio_rustls::rustls::ServerConfig;
     use tokio_rustls::TlsAcceptor;
     use wiremock::{
@@ -1092,9 +1139,65 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
         format!("http://{addr}")
     }
 
+    async fn start_full_backlog_server() -> (String, TcpListener, Vec<TcpStream>) {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut streams = Vec::new();
+        while let Ok(Ok(stream)) =
+            tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(addr)).await
+        {
+            streams.push(stream);
+        }
+
+        (format!("http://{addr}"), listener, streams)
+    }
+
+    async fn start_counting_server(barrier: Option<Arc<Barrier>>) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        tokio::spawn({
+            let connections = connections.clone();
+            async move {
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    connections.fetch_add(1, Ordering::SeqCst);
+                    let barrier = barrier.clone();
+                    tokio::spawn(async move {
+                        let mut request = Vec::new();
+                        let mut buffer = [0u8; 1024];
+                        loop {
+                            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                let n = stream.read(&mut buffer).await.unwrap();
+                                if n == 0 {
+                                    return;
+                                }
+                                request.extend_from_slice(&buffer[..n]);
+                            }
+
+                            request.clear();
+                            if let Some(barrier) = &barrier {
+                                barrier.wait().await;
+                            }
+                            stream
+                                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\na")
+                                .await
+                                .unwrap();
+                        }
+                    });
+                }
+            }
+        });
+
+        (format!("http://{addr}/get"), connections)
+    }
+
     #[tokio::test]
     async fn stat_reports_status_and_content_length() {
-        install_crypto_provider();
+        install_crypto_provider().unwrap();
 
         let test_cases: Vec<(Vec<Mock>, fn(StatResponse))> = vec![
             (
@@ -1212,7 +1315,16 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
             ),
         ];
 
-        let http = HTTP::new(HTTP_SCHEME, None, 1, true, Duration::from_secs(600), true).unwrap();
+        let http = HTTP::new(
+            HTTP_SCHEME,
+            None,
+            1,
+            true,
+            Duration::from_secs(600),
+            true,
+            None,
+        )
+        .unwrap();
         for (mocks, expect) in test_cases {
             let server = MockServer::start().await;
             for mock in mocks {
@@ -1239,7 +1351,7 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
 
     #[tokio::test]
     async fn get_reports_status_and_body() {
-        install_crypto_provider();
+        install_crypto_provider().unwrap();
 
         let test_cases: Vec<(Vec<Mock>, Option<Range>, fn(GetResponse<Body>, &str))> = vec![
             (
@@ -1372,7 +1484,16 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
             ),
         ];
 
-        let http = HTTP::new(HTTP_SCHEME, None, 1, true, Duration::from_secs(600), true).unwrap();
+        let http = HTTP::new(
+            HTTP_SCHEME,
+            None,
+            1,
+            true,
+            Duration::from_secs(600),
+            true,
+            None,
+        )
+        .unwrap();
         for (mocks, range, expect) in test_cases {
             let server = MockServer::start().await;
             for mock in mocks {
@@ -1401,8 +1522,58 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
     }
 
     #[tokio::test]
+    async fn get_opens_connections_only_for_concurrent_requests() {
+        const REQUESTS: usize = 8;
+
+        let test_cases = vec![(true, REQUESTS), (false, 1)];
+
+        for (concurrent, expected_connections) in test_cases {
+            let barrier = concurrent.then(|| Arc::new(Barrier::new(REQUESTS)));
+            let (url, connections) = start_counting_server(barrier).await;
+            let http = HTTP::new(
+                HTTP_SCHEME,
+                None,
+                0,
+                true,
+                Duration::from_secs(600),
+                true,
+                None,
+            )
+            .unwrap();
+            let request = || {
+                http.get(GetRequest {
+                    task_id: "test".to_string(),
+                    piece_id: "test".to_string(),
+                    url: url.clone(),
+                    range: None,
+                    http_header: Some(HeaderMap::new()),
+                    timeout: Duration::from_secs(5),
+                    client_cert: None,
+                    object_storage: None,
+                    hdfs: None,
+                    hugging_face: None,
+                    model_scope: None,
+                    open_csg: None,
+                })
+            };
+
+            if concurrent {
+                for response in futures::future::join_all((0..REQUESTS).map(|_| request())).await {
+                    assert_eq!(response.unwrap().text().await.unwrap(), "a");
+                }
+            } else {
+                for _ in 0..REQUESTS {
+                    assert_eq!(request().await.unwrap().text().await.unwrap(), "a");
+                }
+            }
+
+            assert_eq!(connections.load(Ordering::SeqCst), expected_connections);
+        }
+    }
+
+    #[tokio::test]
     async fn exists_reports_whether_the_file_exists() {
-        install_crypto_provider();
+        install_crypto_provider().unwrap();
 
         let test_cases = vec![
             (vec![(None, 200)], true),
@@ -1410,7 +1581,16 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
             (vec![(Some("bytes=0-"), 416), (None, 200)], true),
         ];
 
-        let http = HTTP::new(HTTP_SCHEME, None, 1, true, Duration::from_secs(600), true).unwrap();
+        let http = HTTP::new(
+            HTTP_SCHEME,
+            None,
+            1,
+            true,
+            Duration::from_secs(600),
+            true,
+            None,
+        )
+        .unwrap();
         for (responses, expected) in test_cases {
             let server = MockServer::start().await;
             for &(range, status) in &responses {
@@ -1444,8 +1624,17 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
 
     #[tokio::test]
     async fn requests_without_header_are_rejected() {
-        install_crypto_provider();
-        let http = HTTP::new(HTTP_SCHEME, None, 1, true, Duration::from_secs(600), true).unwrap();
+        install_crypto_provider().unwrap();
+        let http = HTTP::new(
+            HTTP_SCHEME,
+            None,
+            1,
+            true,
+            Duration::from_secs(600),
+            true,
+            None,
+        )
+        .unwrap();
         let url = "http://127.0.0.1/missing";
 
         let stat = http
@@ -1501,9 +1690,18 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
 
     #[tokio::test]
     async fn connection_failures_are_reported_per_operation() {
-        install_crypto_provider();
+        install_crypto_provider().unwrap();
         let url = format!("{}/file", start_closing_server().await);
-        let http = HTTP::new(HTTP_SCHEME, None, 0, true, Duration::from_secs(600), true).unwrap();
+        let http = HTTP::new(
+            HTTP_SCHEME,
+            None,
+            0,
+            true,
+            Duration::from_secs(600),
+            true,
+            None,
+        )
+        .unwrap();
 
         let stat = http
             .stat(StatRequest {
@@ -1563,8 +1761,47 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
     }
 
     #[tokio::test]
+    async fn stat_fails_within_the_connect_timeout_when_the_server_does_not_accept() {
+        install_crypto_provider().unwrap();
+        let (url, _listener, _streams) = start_full_backlog_server().await;
+        let http = HTTP::new(
+            HTTP_SCHEME,
+            None,
+            0,
+            true,
+            Duration::from_secs(600),
+            true,
+            None,
+        )
+        .unwrap();
+
+        let started_at = Instant::now();
+        let stat = http
+            .stat(StatRequest {
+                task_id: "test".to_string(),
+                url: format!("{url}/file"),
+                http_header: Some(HeaderMap::new()),
+                timeout: Duration::from_secs(60),
+                client_cert: None,
+                object_storage: None,
+                hdfs: None,
+                hugging_face: None,
+                model_scope: None,
+                open_csg: None,
+            })
+            .await
+            .unwrap();
+        let elapsed = started_at.elapsed();
+        assert!(!stat.success);
+        assert!(
+            elapsed < super::DEFAULT_CONNECT_TIMEOUT * 2,
+            "elapsed: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn https_requests_trust_the_given_ca_or_skip_verification() {
-        install_crypto_provider();
+        install_crypto_provider().unwrap();
 
         let test_cases: Vec<(Option<&str>, fn(StatResponse), fn(GetResponse<Body>, &str))> = vec![
             (
@@ -1591,7 +1828,16 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
         ];
 
         let server_url = start_https_server(SERVER_CERT, SERVER_KEY).await;
-        let http = HTTP::new(HTTPS_SCHEME, None, 1, true, Duration::from_secs(600), true).unwrap();
+        let http = HTTP::new(
+            HTTPS_SCHEME,
+            None,
+            1,
+            true,
+            Duration::from_secs(600),
+            true,
+            None,
+        )
+        .unwrap();
         for (ca_pem, expect_stat, expect_get) in test_cases {
             let client_cert = ca_pem.map(|pem| load_certs_from_pem(pem).unwrap());
             let response = http
@@ -1633,9 +1879,106 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
         }
     }
 
+    #[tokio::test]
+    async fn https_requests_verify_the_server_cert_with_tls_client_config() {
+        install_crypto_provider().unwrap();
+
+        let now = std::time::SystemTime::now();
+        let not_before = (now - Duration::from_secs(86400)).into();
+        let not_after = (now + Duration::from_secs(86400 * 30)).into();
+
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        ca_params.not_before = not_before;
+        ca_params.not_after = not_after;
+        let ca = rcgen::Certificate::from_params(ca_params).unwrap();
+        let ca_pem = ca.serialize_pem().unwrap();
+
+        let mut wrong_ca_params = rcgen::CertificateParams::default();
+        wrong_ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        wrong_ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        wrong_ca_params.not_before = not_before;
+        wrong_ca_params.not_after = not_after;
+        let wrong_ca = rcgen::Certificate::from_params(wrong_ca_params).unwrap();
+        let wrong_ca_pem = wrong_ca.serialize_pem().unwrap();
+
+        let mut server_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]);
+        server_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        server_params.not_before = not_before;
+        server_params.not_after = not_after;
+        let server_cert = rcgen::Certificate::from_params(server_params).unwrap();
+        let server_cert_pem = server_cert.serialize_pem_with_signer(&ca).unwrap();
+        let server_key_pem = server_cert.serialize_private_key_pem();
+
+        let test_cases: Vec<(Option<&str>, bool)> = vec![
+            (None, true),
+            (Some(ca_pem.as_str()), true),
+            (Some(wrong_ca_pem.as_str()), false),
+        ];
+
+        let server_url = start_https_server(&server_cert_pem, &server_key_pem).await;
+        for (ca_pem, success) in test_cases {
+            let tls_client_config = ca_pem
+                .map(|pem| load_rustls_client_config(load_certs_from_pem(pem).unwrap()).unwrap());
+            let http = HTTP::new(
+                HTTPS_SCHEME,
+                None,
+                1,
+                true,
+                Duration::from_secs(600),
+                true,
+                tls_client_config,
+            )
+            .unwrap();
+
+            let response = http
+                .stat(StatRequest {
+                    task_id: "test".to_string(),
+                    url: server_url.clone(),
+                    http_header: Some(HeaderMap::new()),
+                    timeout: Duration::from_secs(5),
+                    client_cert: None,
+                    object_storage: None,
+                    hdfs: None,
+                    hugging_face: None,
+                    model_scope: None,
+                    open_csg: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(response.success, success);
+
+            let response = http
+                .get(GetRequest {
+                    task_id: "test".to_string(),
+                    piece_id: "test".to_string(),
+                    url: server_url.clone(),
+                    range: None,
+                    http_header: Some(HeaderMap::new()),
+                    timeout: Duration::from_secs(5),
+                    client_cert: None,
+                    object_storage: None,
+                    hdfs: None,
+                    hugging_face: None,
+                    model_scope: None,
+                    open_csg: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(response.success, success);
+        }
+    }
+
     #[test]
     fn make_request_headers_fills_defaults_without_overriding() {
-        install_crypto_provider();
+        install_crypto_provider().unwrap();
 
         let test_cases: Vec<(
             Option<Vec<(&'static str, &'static str)>>,
@@ -1759,6 +2102,7 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
                 true,
                 Duration::from_secs(600),
                 true,
+                None,
             )
             .unwrap();
 
@@ -1769,7 +2113,7 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
 
     #[tokio::test]
     async fn get_caches_absolute_307_locations_until_ttl_expires() {
-        install_crypto_provider();
+        install_crypto_provider().unwrap();
 
         let test_cases: Vec<(bool, Duration, fn(&str) -> String, Duration, u64)> = vec![
             (
@@ -1823,7 +2167,7 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
                 .mount(&server)
                 .await;
 
-            let http = HTTP::new(HTTP_SCHEME, None, 1, enable_cache, ttl, true).unwrap();
+            let http = HTTP::new(HTTP_SCHEME, None, 1, enable_cache, ttl, true, None).unwrap();
             let url = format!("{}/redirect", server.uri());
             for _ in 0..2 {
                 let mut response = http
@@ -1847,6 +2191,184 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
                 assert_eq!(response.text().await.unwrap(), "target content");
 
                 tokio::time::sleep(wait).await;
+            }
+
+            server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn get_falls_back_to_the_original_url_when_the_cached_redirect_is_rejected() {
+        install_crypto_provider().unwrap();
+
+        let test_cases = vec![
+            (401, 1, StatusCode::OK),
+            (403, 1, StatusCode::OK),
+            (404, 1, StatusCode::OK),
+            (416, 0, StatusCode::RANGE_NOT_SATISFIABLE),
+        ];
+
+        for (rejected_status, expected_fallback_requests, expected_status) in test_cases {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/expired"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("target content"))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/expired"))
+                .respond_with(ResponseTemplate::new(rejected_status))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/target"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("target content"))
+                .expect(expected_fallback_requests)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/redirect"))
+                .respond_with(
+                    ResponseTemplate::new(307)
+                        .insert_header("Location", format!("{}/expired", server.uri()).as_str()),
+                )
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/redirect"))
+                .respond_with(
+                    ResponseTemplate::new(307)
+                        .insert_header("Location", format!("{}/target", server.uri()).as_str()),
+                )
+                .expect(expected_fallback_requests)
+                .mount(&server)
+                .await;
+
+            let http = HTTP::new(
+                HTTP_SCHEME,
+                None,
+                1,
+                true,
+                Duration::from_secs(600),
+                true,
+                None,
+            )
+            .unwrap();
+            let url = format!("{}/redirect", server.uri());
+            for expected_status in [StatusCode::OK, expected_status] {
+                let response = http
+                    .get(GetRequest {
+                        task_id: "test".to_string(),
+                        piece_id: "test".to_string(),
+                        url: url.clone(),
+                        range: None,
+                        http_header: Some(HeaderMap::new()),
+                        timeout: Duration::from_secs(5),
+                        client_cert: None,
+                        object_storage: None,
+                        hdfs: None,
+                        hugging_face: None,
+                        model_scope: None,
+                        open_csg: None,
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.http_status_code,
+                    Some(expected_status),
+                    "rejected status: {rejected_status}"
+                );
+            }
+
+            server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn stat_falls_back_to_the_original_url_when_the_cached_redirect_is_rejected() {
+        install_crypto_provider().unwrap();
+
+        let test_cases = vec![
+            (401, 1, StatusCode::OK),
+            (403, 1, StatusCode::OK),
+            (404, 1, StatusCode::OK),
+            (416, 0, StatusCode::RANGE_NOT_SATISFIABLE),
+        ];
+
+        for (rejected_status, expected_fallback_requests, expected_status) in test_cases {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/expired"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("target content"))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/expired"))
+                .respond_with(ResponseTemplate::new(rejected_status))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/target"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("target content"))
+                .expect(expected_fallback_requests)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/redirect"))
+                .respond_with(
+                    ResponseTemplate::new(307)
+                        .insert_header("Location", format!("{}/expired", server.uri()).as_str()),
+                )
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/redirect"))
+                .respond_with(
+                    ResponseTemplate::new(307)
+                        .insert_header("Location", format!("{}/target", server.uri()).as_str()),
+                )
+                .expect(expected_fallback_requests)
+                .mount(&server)
+                .await;
+
+            let http = HTTP::new(
+                HTTP_SCHEME,
+                None,
+                1,
+                true,
+                Duration::from_secs(600),
+                true,
+                None,
+            )
+            .unwrap();
+            let url = format!("{}/redirect", server.uri());
+            for expected_status in [StatusCode::OK, expected_status] {
+                let response = http
+                    .stat(StatRequest {
+                        task_id: "test".to_string(),
+                        url: url.clone(),
+                        http_header: Some(HeaderMap::new()),
+                        timeout: Duration::from_secs(5),
+                        client_cert: None,
+                        object_storage: None,
+                        hdfs: None,
+                        hugging_face: None,
+                        model_scope: None,
+                        open_csg: None,
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.http_status_code,
+                    Some(expected_status),
+                    "rejected status: {rejected_status}"
+                );
             }
 
             server.verify().await;

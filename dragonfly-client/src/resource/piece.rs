@@ -99,6 +99,7 @@ struct ParentPiece<'a> {
     number: u32,
     offset: u64,
     length: u64,
+    is_prefetch: bool,
     parent: &'a piece_collector::CollectedParent,
 }
 
@@ -393,6 +394,25 @@ impl Piece {
         Span::current().record("piece_id", piece_id);
         Span::current().record("piece_length", length);
 
+        // Wait for the in-flight piece before acquiring the rate limiters.
+        if let Ok(piece) = self.storage.wait_for_piece_finished(piece_id).await {
+            debug!("finished piece {} from local", piece_id);
+            collect_download_piece_traffic_metrics(&TrafficType::LocalPeer, length);
+            return Ok(piece);
+        }
+
+        // Acquire the rate limiters before claiming the piece, so the claim is
+        // not held while waiting for tokens.
+        if is_prefetch {
+            self.prefetch_bandwidth_limiter
+                .acquire(length as usize)
+                .await;
+        }
+
+        self.download_bandwidth_limiter
+            .acquire(length as usize)
+            .await;
+
         // Record the start of downloading piece.
         let piece = self
             .storage
@@ -413,23 +433,12 @@ impl Piece {
             };
         });
 
-        if is_prefetch {
-            // Acquire the prefetch rate limiter.
-            self.prefetch_bandwidth_limiter
-                .acquire(length as usize)
-                .await;
-        }
-
-        // Acquire the download rate limiter.
-        self.download_bandwidth_limiter
-            .acquire(length as usize)
-            .await;
-
         // Record the start time.
         let start_time = Instant::now();
         match self
             .download_parent_piece(ParentPiece {
                 kind: PieceKind::Regular,
+                is_prefetch,
                 id: piece_id,
                 task_id,
                 host_id,
@@ -480,6 +489,29 @@ impl Piece {
         Span::current().record("piece_id", piece_id);
         Span::current().record("piece_length", length);
 
+        // Wait for the in-flight piece before acquiring the rate limiters.
+        if let Ok(piece) = self.storage.wait_for_piece_finished(piece_id).await {
+            debug!("finished piece {} from local", piece_id);
+            collect_download_piece_traffic_metrics(&TrafficType::LocalPeer, length);
+            return Ok(piece);
+        }
+
+        // Acquire the rate limiters before claiming the piece, so the claim is
+        // not held while waiting for tokens.
+        if is_prefetch {
+            self.prefetch_bandwidth_limiter
+                .acquire(length as usize)
+                .await;
+        }
+
+        self.back_to_source_bandwidth_limiter
+            .acquire(length as usize)
+            .await;
+
+        self.download_bandwidth_limiter
+            .acquire(length as usize)
+            .await;
+
         // Record the start of downloading piece.
         let piece = self
             .storage
@@ -499,23 +531,6 @@ impl Piece {
                 error!("set piece metadata failed: {}", err)
             };
         });
-
-        if is_prefetch {
-            // Acquire the prefetch rate limiter.
-            self.prefetch_bandwidth_limiter
-                .acquire(length as usize)
-                .await;
-        }
-
-        // Acquire the back to source rate limiter.
-        self.back_to_source_bandwidth_limiter
-            .acquire(length as usize)
-            .await;
-
-        // Acquire the download rate limiter.
-        self.download_bandwidth_limiter
-            .acquire(length as usize)
-            .await;
 
         // Download the piece from the source.
         let backend = self.backend_factory.build(url).inspect_err(|err| {
@@ -601,6 +616,7 @@ impl Piece {
                 task_id,
                 offset,
                 length,
+                is_prefetch,
                 &mut stream,
                 self.config.storage.write_piece_timeout,
             )
@@ -748,6 +764,7 @@ impl Piece {
         match self
             .download_parent_piece(ParentPiece {
                 kind: PieceKind::Persistent,
+                is_prefetch: false,
                 id: piece_id,
                 task_id,
                 host_id,
@@ -797,6 +814,27 @@ impl Piece {
         Span::current().record("piece_id", piece_id);
         Span::current().record("piece_length", length);
 
+        // Wait for the in-flight piece before acquiring the rate limiters.
+        if let Ok(piece) = self
+            .storage
+            .wait_for_persistent_piece_finished(piece_id)
+            .await
+        {
+            debug!("finished piece {} from local", piece_id);
+            collect_download_piece_traffic_metrics(&TrafficType::LocalPeer, length);
+            return Ok(piece);
+        }
+
+        // Acquire the rate limiters before claiming the piece, so the claim is
+        // not held while waiting for tokens.
+        self.back_to_source_bandwidth_limiter
+            .acquire(length as usize)
+            .await;
+
+        self.download_bandwidth_limiter
+            .acquire(length as usize)
+            .await;
+
         // Record the start of downloading piece.
         let piece = self
             .storage
@@ -820,16 +858,6 @@ impl Piece {
                 error!("set piece metadata failed: {}", err)
             };
         });
-
-        // Acquire the back to source rate limiter.
-        self.back_to_source_bandwidth_limiter
-            .acquire(length as usize)
-            .await;
-
-        // Acquire the download rate limiter.
-        self.download_bandwidth_limiter
-            .acquire(length as usize)
-            .await;
 
         // Download the piece from the source.
         let backend = self.backend_factory.build(url).inspect_err(|err| {
@@ -1064,6 +1092,7 @@ impl Piece {
         match self
             .download_parent_piece(ParentPiece {
                 kind: PieceKind::PersistentCache,
+                is_prefetch: false,
                 id: piece_id,
                 task_id,
                 host_id,
@@ -1282,6 +1311,7 @@ impl Piece {
                         piece.length,
                         &digest,
                         &piece.parent.id,
+                        piece.is_prefetch,
                         &mut stream,
                         self.config.storage.write_piece_timeout,
                     )
@@ -1320,9 +1350,11 @@ impl Piece {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
     use futures::StreamExt;
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
     use tempfile::tempdir;
 
     async fn piece(dir: &Path) -> Piece {
@@ -1458,6 +1490,7 @@ mod tests {
         };
         let request = |length| ParentPiece {
             kind: PieceKind::Regular,
+            is_prefetch: false,
             id: "piece",
             task_id: "task",
             host_id: "host",
@@ -1567,6 +1600,7 @@ mod tests {
             };
             let request = ParentPiece {
                 kind: PieceKind::Regular,
+                is_prefetch: false,
                 id: &piece_id,
                 task_id: &task_id,
                 host_id: "host-1",
@@ -1603,6 +1637,70 @@ mod tests {
             reader.read_to_end(&mut bytes).await.unwrap();
             assert_eq!(bytes, b"hello");
         }
+    }
+
+    #[tokio::test]
+    async fn download_from_source_waits_for_the_in_flight_piece_before_the_rate_limiters() {
+        let dir = tempdir().unwrap();
+        let piece = Arc::new(piece(dir.path()).await);
+        let task_id = "d3add1f66b0d0b8083f14479d6e181ec9e2b34cf07d4a1a2ee2fcf51d3a3f14a";
+        let piece_id = piece.id(task_id, 0);
+        let length = 64;
+
+        piece
+            .storage
+            .download_task_started(task_id, length, length, None)
+            .await
+            .unwrap();
+        piece
+            .storage
+            .download_piece_started(piece_id.as_str(), 0, 0, length)
+            .await
+            .unwrap();
+
+        let download = tokio::spawn({
+            let (piece, piece_id) = (piece.clone(), piece_id.clone());
+            async move {
+                piece
+                    .download_from_source(
+                        piece_id.as_str(),
+                        task_id,
+                        0,
+                        "http://example.com",
+                        0,
+                        length,
+                        HeaderMap::new(),
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+            }
+        });
+
+        piece
+            .storage
+            .download_piece_from_source_finished(
+                piece_id.as_str(),
+                task_id,
+                0,
+                length,
+                false,
+                &mut futures::stream::iter([Ok(Bytes::from(vec![0u8; length as usize]))]),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+
+        let finished = tokio::time::timeout(Duration::from_secs(1), download)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(finished.is_finished());
     }
 
     #[tokio::test]

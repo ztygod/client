@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.5.8"
+version = "1.5.15"
 authors = ["The Dragonfly Developers"]
 edition = "2021"
 readme = "README.md"
@@ -35,25 +35,25 @@ chrono = { version = "0.4.45", features = ["clock", "serde"] }
 clap = { version = "4.6.1", features = ["derive", "env"] }
 crc32fast = "1.5.0"
 dashmap = "6.1.0"
-dragonfly-api = "=2.3.8"
-dragonfly-client = { path = "dragonfly-client", version = "1.5.8" }
-dragonfly-client-backend = { path = "dragonfly-client-backend", version = "1.5.8" }
-dragonfly-client-config = { path = "dragonfly-client-config", version = "1.5.8" }
-dragonfly-client-core = { path = "dragonfly-client-core", version = "1.5.8" }
-dragonfly-client-init = { path = "dragonfly-client-init", version = "1.5.8" }
-dragonfly-client-metric = { path = "dragonfly-client-metric", version = "1.5.8" }
-dragonfly-client-rdma = { path = "dragonfly-client-rdma", version = "1.5.8" }
-dragonfly-client-storage = { path = "dragonfly-client-storage", version = "1.5.8" }
-dragonfly-client-util = { path = "dragonfly-client-util", version = "1.5.8" }
+dragonfly-api = "=2.3.17"
+dragonfly-hashring = "0.3.0"
+dragonfly-client = { path = "dragonfly-client", version = "1.5.15" }
+dragonfly-client-backend = { path = "dragonfly-client-backend", version = "1.5.15" }
+dragonfly-client-config = { path = "dragonfly-client-config", version = "1.5.15" }
+dragonfly-client-core = { path = "dragonfly-client-core", version = "1.5.15" }
+dragonfly-client-init = { path = "dragonfly-client-init", version = "1.5.15" }
+dragonfly-client-metric = { path = "dragonfly-client-metric", version = "1.5.15" }
+dragonfly-client-rdma = { path = "dragonfly-client-rdma", version = "1.5.15" }
+dragonfly-client-storage = { path = "dragonfly-client-storage", version = "1.5.15" }
+dragonfly-client-util = { path = "dragonfly-client-util", version = "1.5.15" }
 fastrand = "2.4.1"
 fs2 = "0.4.3"
 futures = "0.3.32"
-hashring = "0.3.6"
 hex = "0.4"
 hostname = "^0.4"
 http = "1"
 http-body-util = "0.1.3"
-http-range-header = "0.4.2"
+http-range-header = "1.1.0"
 humantime = "2.3.0"
 humantime-serde = "1.1.1"
 hyper = { version = "1.9", features = ["full"] }
@@ -73,7 +73,8 @@ hyper-util = { version = "0.1.20", features = [
 ] }
 leaky-bucket = "1.1.2"
 local-ip-address = "0.6.5"
-lru = "0.18.1"
+lru = "0.19.0"
+mocktail = "0.3.2"
 oci-client = { version = "0.18.0", default-features = false, features = [
   "rustls-tls"
 ] }
@@ -93,7 +94,7 @@ opendal = { version = "0.55.0", default-features = false, features = [
 percent-encoding = "2.3.2"
 pkg-config = "0.3"
 prost-wkt-types = "0.7"
-rcgen = { version = "0.13.2", features = ["x509-parser"] }
+rcgen = { version = "0.12.1", features = ["x509-parser"] }
 regex = "1.12.3"
 reqwest = { version = "0.12.28", default-features = false, features = [
   "blocking",
@@ -106,13 +107,14 @@ reqwest = { version = "0.12.28", default-features = false, features = [
 ] }
 reqwest-middleware = "0.4"
 reqwest-tracing = "0.5"
-rocksdb = "0.24.0"
+rocksdb = { version = "0.24.0", default-features = false, features = ["lz4", "bindgen-runtime"] }
 rustls = { version = "0.23.40", default-features = false, features = [
   "aws_lc_rs",
   "tls12"
 ] }
 rustls-pemfile = "2.2.0"
 rustls-pki-types = "1.14.1"
+rustls-platform-verifier = "0.7.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.150"
 serde_regex = "1.2.0"
@@ -133,18 +135,16 @@ tokio-stream = "0.1.18"
 tokio-util = { version = "0.7.18", features = ["full"] }
 toml = "0.8.23"
 toml_edit = "0.25.12"
-tonic = { version = "=0.14.6", features = ["tls-aws-lc"] }
+tonic = { version = "=0.14.9", features = ["tls-aws-lc"] }
 axum = { version = "=0.8.9", default-features = false }
-tonic-health = "=0.14.6"
-tonic-reflection = "=0.14.6"
+tonic-health = "=0.14.9"
+tonic-reflection = "=0.14.9"
 tracing = "0.1"
 url = "2.5.4"
 uuid = { version = "1.20", features = ["v4"] }
 validator = { version = "0.16", features = ["derive"] }
 vortex-protocol = "0.2.0"
-
-# TODO(Gaius): Remove the git dependency after the next release of mocktail, refer to https://github.com/IBM/mocktail/issues/65.
-mocktail = { git = "https://github.com/IBM/mocktail", rev = "860e75e171a8eb818083813dbeed4401d1a40b3b", version = "0.3.0" }
+x509-parser = "0.18.1"
 
 [profile.bench]
 debug = true
@@ -158,7 +158,7 @@ incremental = true
 [profile.release]
 opt-level = 3
 strip = "symbols"
-lto = "fat"
+lto = "thin"
 panic = "abort"
 codegen-units = 1
 

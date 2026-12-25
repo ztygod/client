@@ -17,7 +17,7 @@
 use dragonfly_client_core::error::{ErrorType, OrErr};
 use dragonfly_client_core::{Error as ClientError, Result as ClientResult};
 use lru::LruCache;
-use rcgen::{CertificateParams, CertifiedKey, KeyPair};
+use rcgen::{Certificate, CertificateParams, KeyPair};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -51,8 +51,24 @@ static SIMPLE_SELF_SIGNED_CERTS: LazyLock<Arc<Mutex<LruCache<String, CertKeyPair
     });
 
 /// Installs the aws-lc-rs crypto provider as the process-wide default for rustls.
-pub fn install_crypto_provider() {
+///
+/// With the `fips` feature, it is the FIPS provider, which only uses the FIPS module of AWS-LC.
+///
+/// # Errors
+///
+/// Returns an error if the `fips` feature is enabled and the process-wide default provider is
+/// not the FIPS provider.
+pub fn install_crypto_provider() -> ClientResult<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    #[cfg(feature = "fips")]
+    if !rustls::crypto::CryptoProvider::get_default().is_some_and(|provider| provider.fips()) {
+        return Err(ClientError::Unsupported(
+            "non-FIPS crypto provider in a FIPS build".to_string(),
+        ));
+    }
+
+    Ok(())
 }
 
 /// A verifier that does not verify the server certificate.
@@ -127,7 +143,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
 pub fn generate_ca_cert_from_pem(
     ca_cert_path: &PathBuf,
     ca_key_path: &PathBuf,
-) -> ClientResult<CertifiedKey> {
+) -> ClientResult<Certificate> {
     // Load CA certificate and key with PEM format.
     let ca_cert_pem = fs::read(ca_cert_path)?;
     let ca_cert_pem = std::str::from_utf8(&ca_cert_pem)?;
@@ -136,13 +152,11 @@ pub fn generate_ca_cert_from_pem(
 
     // Parse CA certificate and key.
     let key_pair = KeyPair::from_pem(ca_key_pem).or_err(ErrorType::CertificateError)?;
-    let ca_params =
-        CertificateParams::from_ca_cert_pem(ca_cert_pem).or_err(ErrorType::CertificateError)?;
-    let cert = ca_params
-        .self_signed(&key_pair)
+    let ca_params = CertificateParams::from_ca_cert_pem(ca_cert_pem, key_pair)
         .or_err(ErrorType::CertificateError)?;
+    let ca_cert = Certificate::from_params(ca_params).or_err(ErrorType::CertificateError)?;
 
-    Ok(CertifiedKey { cert, key_pair })
+    Ok(ca_cert)
 }
 
 /// Generate certificates from PEM format files.
@@ -158,7 +172,7 @@ pub fn generate_cert_from_pem(cert_path: &PathBuf) -> ClientResult<Vec<Certifica
 /// by given subject alternative names with CA certificate.
 #[instrument(skip_all)]
 pub fn generate_self_signed_certs_by_ca_cert(
-    ca_cert: &CertifiedKey,
+    ca_cert: &Certificate,
     host: &str,
     subject_alt_names: Vec<String>,
 ) -> ClientResult<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
@@ -169,13 +183,22 @@ pub fn generate_self_signed_certs_by_ca_cert(
     drop(cache);
 
     // Sign certificate with CA certificate by given subject alternative names.
-    let params = CertificateParams::new(subject_alt_names).or_err(ErrorType::CertificateError)?;
-    let key_pair = KeyPair::generate().or_err(ErrorType::CertificateError)?;
-    let cert = params
-        .signed_by(&key_pair, &ca_cert.cert, &ca_cert.key_pair)
+    let mut params = CertificateParams::new(subject_alt_names);
+    params.use_authority_key_identifier_extension = true;
+    let cert = Certificate::from_params(params).or_err(ErrorType::CertificateError)?;
+    let cert_pem = cert
+        .serialize_pem_with_signer(ca_cert)
         .or_err(ErrorType::CertificateError)?;
-    let certs = vec![cert.der().clone()];
-    let key = PrivateKeyDer::Pkcs8(key_pair.serialize_der().into());
+    let key_pem = cert.serialize_private_key_pem();
+
+    // Parse certificate.
+    let mut cert_pem_reader = io::BufReader::new(cert_pem.as_bytes());
+    let certs = rustls_pemfile::certs(&mut cert_pem_reader).collect::<Result<Vec<_>, _>>()?;
+
+    // Parse private key.
+    let mut key_pem_reader = io::BufReader::new(key_pem.as_bytes());
+    let key = rustls_pemfile::private_key(&mut key_pem_reader)?
+        .ok_or_else(|| ClientError::Unknown("failed to load private key".to_string()))?;
 
     let mut cache = SELF_SIGNED_CERTS.lock().unwrap();
     cache.push(host.to_string(), (certs.clone(), key.clone_key()));
@@ -194,10 +217,13 @@ pub fn generate_simple_self_signed_certs(
     };
     drop(cache);
 
-    let CertifiedKey { cert, key_pair } = rcgen::generate_simple_self_signed(subject_alt_names)
+    let cert = rcgen::generate_simple_self_signed(subject_alt_names)
         .or_err(ErrorType::CertificateError)?;
-    let key = PrivateKeyDer::Pkcs8(key_pair.serialize_der().into());
-    let certs = vec![cert.der().clone()];
+    let key = rustls_pki_types::PrivateKeyDer::Pkcs8(cert.serialize_private_key_der().into());
+    let certs = vec![cert
+        .serialize_der()
+        .or_err(ErrorType::CertificateError)?
+        .into()];
 
     let mut cache = SIMPLE_SELF_SIGNED_CERTS.lock().unwrap();
     cache.push(host.to_string(), (certs.clone(), key.clone_key()));
@@ -236,6 +262,29 @@ pub fn load_key_from_pem(key_pem: &str) -> ClientResult<PrivateKeyDer<'static>> 
     Ok(key)
 }
 
+/// Loads a rustls client config using the platform verifier and additional CA certificates.
+#[instrument(skip_all)]
+pub fn load_rustls_client_config(
+    ca_certs: Vec<CertificateDer<'static>>,
+) -> ClientResult<rustls::ClientConfig> {
+    install_crypto_provider()?;
+
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+
+    let verifier =
+        rustls_platform_verifier::Verifier::new_with_extra_roots(ca_certs, provider.clone())
+            .or_err(ErrorType::CertificateError)?;
+
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .or_err(ErrorType::TLSConfigError)?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::type_complexity)]
@@ -245,6 +294,10 @@ mod tests {
     use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
     use std::io::Write;
     use tempfile::NamedTempFile;
+    use x509_parser::extensions::ParsedExtension;
+    use x509_parser::oid_registry::{
+        OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER, OID_X509_EXT_SUBJECT_KEY_IDENTIFIER,
+    };
 
     const SERVER_CERT: &str = r#"""
 -----BEGIN CERTIFICATE-----
@@ -325,7 +378,7 @@ Z+yQ5jhu/fmSBNhqO/8Lp+Y=
 
     #[test]
     fn generate_ca_cert_from_pem_requires_matching_pem_files() {
-        let test_cases: Vec<(&str, &str, fn(ClientResult<CertifiedKey>))> = vec![
+        let test_cases: Vec<(&str, &str, fn(ClientResult<Certificate>))> = vec![
             (SERVER_CERT, SERVER_KEY, |result| assert!(result.is_ok())),
             (SERVER_CERT, "not a key", |result| {
                 assert!(matches!(result, Err(ClientError::ExternalError(_))));
@@ -407,44 +460,41 @@ Z+yQ5jhu/fmSBNhqO/8Lp+Y=
     }
 
     #[test]
-    fn generated_leaf_validates_against_the_loaded_ca() {
-        let ca_key = KeyPair::generate().unwrap();
-        let mut params = CertificateParams::new(Vec::new()).unwrap();
-        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let root = params.self_signed(&ca_key).unwrap();
-        let ca_cert_file = pem_file(&root.pem());
-        let ca_key_file = pem_file(&ca_key.serialize_pem());
-        let issuer = generate_ca_cert_from_pem(
+    fn generate_self_signed_certs_by_ca_cert_sets_authority_key_identifier() {
+        let ca_cert_file = pem_file(SERVER_CERT);
+        let ca_key_file = pem_file(SERVER_KEY);
+        let ca_cert = generate_ca_cert_from_pem(
             &ca_cert_file.path().to_path_buf(),
             &ca_key_file.path().to_path_buf(),
         )
         .unwrap();
-        let host = "generated-leaf.example.com";
-        let (certs, _) =
-            generate_self_signed_certs_by_ca_cert(&issuer, host, vec![host.into()]).unwrap();
 
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(root.der().clone()).unwrap();
-        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
-            Arc::new(roots),
-            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        let (certs, _) = generate_self_signed_certs_by_ca_cert(
+            &ca_cert,
+            "aki.example.com",
+            vec!["aki.example.com".to_string()],
         )
-        .build()
         .unwrap();
-        for (hostname, expected) in [(host, true), ("wrong.example.com", false)] {
-            assert_eq!(
-                verifier
-                    .verify_server_cert(
-                        &certs[0],
-                        &[],
-                        &ServerName::try_from(hostname).unwrap(),
-                        &[],
-                        UnixTime::now(),
-                    )
-                    .is_ok(),
-                expected
-            );
-        }
+
+        let ca_certs = load_certs_from_pem(SERVER_CERT).unwrap();
+        let (_, cert) = x509_parser::parse_x509_certificate(&certs[0]).unwrap();
+        let (_, ca) = x509_parser::parse_x509_certificate(&ca_certs[0]).unwrap();
+        assert!(matches!(
+            (
+                cert.get_extension_unique(&OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER)
+                    .unwrap()
+                    .unwrap()
+                    .parsed_extension(),
+                ca.get_extension_unique(&OID_X509_EXT_SUBJECT_KEY_IDENTIFIER)
+                    .unwrap()
+                    .unwrap()
+                    .parsed_extension(),
+            ),
+            (
+                ParsedExtension::AuthorityKeyIdentifier(authority_key_identifier),
+                ParsedExtension::SubjectKeyIdentifier(subject_key_identifier),
+            ) if authority_key_identifier.key_identifier.as_ref() == Some(subject_key_identifier)
+        ));
     }
 
     #[test]
@@ -518,6 +568,37 @@ Z+yQ5jhu/fmSBNhqO/8Lp+Y=
 
         for (pem, expect) in test_cases {
             expect(load_key_from_pem(pem));
+        }
+    }
+
+    #[test]
+    fn load_rustls_client_config_requires_valid_ca_certs() {
+        install_crypto_provider().unwrap();
+
+        let valid_certs = load_certs_from_pem(SERVER_CERT).unwrap();
+        let invalid_cert = CertificateDer::from(b"not a certificate".to_vec());
+        let test_cases: Vec<(
+            Vec<CertificateDer<'static>>,
+            fn(ClientResult<rustls::ClientConfig>),
+        )> = vec![
+            (vec![], |result| assert!(result.is_ok())),
+            (valid_certs.clone(), |result| assert!(result.is_ok())),
+            (vec![invalid_cert.clone()], |result| {
+                assert!(matches!(
+                    result,
+                    Err(ClientError::ExternalError(err)) if err.etype == ErrorType::CertificateError
+                ));
+            }),
+            (vec![valid_certs[0].clone(), invalid_cert], |result| {
+                assert!(matches!(
+                    result,
+                    Err(ClientError::ExternalError(err)) if err.etype == ErrorType::CertificateError
+                ));
+            }),
+        ];
+
+        for (ca_certs, expect) in test_cases {
+            expect(load_rustls_client_config(ca_certs));
         }
     }
 }

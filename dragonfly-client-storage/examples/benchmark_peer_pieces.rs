@@ -214,6 +214,7 @@ async fn serve(workload: Workload, endpoints: Endpoints) -> Result<()> {
                     &task,
                     offset,
                     length,
+                    false,
                     &mut content,
                     config.storage.write_piece_timeout,
                 )
@@ -420,6 +421,7 @@ async fn download_and_write(
                 length,
                 &digest,
                 "benchmark",
+                false,
                 &mut content,
                 timeout,
             )

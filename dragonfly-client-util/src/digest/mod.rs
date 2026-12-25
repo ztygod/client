@@ -22,7 +22,6 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::LazyLock;
-use tracing::instrument;
 
 /// The separator character for digest formatting.
 pub const SEPARATOR: &str = ":";
@@ -31,23 +30,35 @@ pub const SEPARATOR: &str = ":";
 pub const DEFAULT_READ_BUFFER_SIZE: usize = 2 * 1024 * 1024;
 
 /// Regex pattern for OCI blob URLs, e.g. http(s)://<registry>/v2/<repository>/blobs/<digest>.
-static BLOB_URL_REGEX: LazyLock<Regex> =
+static BLOB_DIGEST_URL_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(.*)://(.*)/v2/(.*)/blobs/([^?]+)(?:\?.*)?$").unwrap());
 
 /// Checks if the URL is an OCI blob URL.
-pub fn is_blob_url(url: &str) -> bool {
-    BLOB_URL_REGEX.is_match(url)
+pub fn is_blob_digest_url(url: &str) -> bool {
+    BLOB_DIGEST_URL_REGEX.is_match(url)
 }
 
 /// Regex pattern for OCI manifest URLs, e.g. http(s)://<registry>/v2/<repository>/manifests/<reference>.
 static MANIFEST_URL_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(.*)://(.*)/v2/(.*)/manifests/([^?]+)(?:\?.*)?$").unwrap());
+    LazyLock::new(|| Regex::new(r"^(.*)://(.*?)/v2/(.*)/manifests/([^?]+)(?:\?.*)?$").unwrap());
 
-/// Checks if the URL is an OCI manifest URL whose reference is a digest with a
-/// supported algorithm. A manifest URL referenced by a tag returns false, so it
-/// falls back to the url based task id.
+/// Checks if the URL is an OCI manifest URL.
+pub fn is_manifest_url(url: &str) -> bool {
+    MANIFEST_URL_REGEX.is_match(url)
+}
+
+/// Regex pattern for OCI manifest URLs referenced by a digest, e.g.
+/// http(s)://<registry>/v2/<repository>/manifests/<digest>.
+static MANIFEST_DIGEST_URL_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(.*)://(.*)/v2/(.*)/manifests/(crc32:[^?]+|sha256:[^?]{64}|sha512:[^?]{128})(?:\?.*)?$",
+    )
+    .unwrap()
+});
+
+/// Checks if the URL is an OCI manifest digest URL.
 pub fn is_manifest_digest_url(url: &str) -> bool {
-    Digest::extract_from_manifest_url(url).is_some()
+    MANIFEST_DIGEST_URL_REGEX.is_match(url)
 }
 
 /// Algorithm for generating digests.
@@ -108,7 +119,7 @@ impl Digest {
 
     /// Extracts the digest from an OCI blob URL, e.g. http(s)://<registry>/v2/<repository>/blobs/<digest>.
     pub fn extract_from_blob_url(url: &str) -> Option<Self> {
-        BLOB_URL_REGEX
+        BLOB_DIGEST_URL_REGEX
             .captures(url)
             .and_then(|caps| caps.get(4))
             .map(|m| m.as_str())?
@@ -116,9 +127,20 @@ impl Digest {
             .ok()
     }
 
-    /// Extracts the digest from an OCI manifest URL, e.g. http(s)://<registry>/v2/<repository>/manifests/<digest>.
-    pub fn extract_from_manifest_url(url: &str) -> Option<Self> {
-        MANIFEST_URL_REGEX
+    /// Extracts the registry, the repository and the reference from an OCI manifest URL, e.g.
+    /// http(s)://<registry>/v2/<repository>/manifests/<reference>.
+    pub fn extract_from_manifest_url(url: &str) -> Option<(&str, &str, &str)> {
+        let captures = MANIFEST_URL_REGEX.captures(url)?;
+        Some((
+            captures.get(2)?.as_str(),
+            captures.get(3)?.as_str(),
+            captures.get(4)?.as_str(),
+        ))
+    }
+
+    /// Extracts the digest from an OCI manifest digest URL, e.g. http(s)://<registry>/v2/<repository>/manifests/<digest>.
+    pub fn extract_from_manifest_digest_url(url: &str) -> Option<Self> {
+        MANIFEST_DIGEST_URL_REGEX
             .captures(url)
             .and_then(|caps| caps.get(4))
             .map(|m| m.as_str())?
@@ -192,7 +214,6 @@ impl FromStr for Digest {
 }
 
 /// Calculates the digest of a file.
-#[instrument(level = "debug", skip_all)]
 pub fn calculate_file_digest(algorithm: Algorithm, path: &Path) -> ClientResult<Digest> {
     let f = std::fs::File::open(path)?;
     let mut reader = io::BufReader::with_capacity(DEFAULT_READ_BUFFER_SIZE, f);
@@ -225,13 +246,13 @@ pub fn calculate_file_digest(algorithm: Algorithm, path: &Path) -> ClientResult<
 }
 
 /// Verifies the digest of a file against an expected digest.
-pub fn verify_file_digest(expected_digest: Digest, file_path: &Path) -> ClientResult<()> {
-    let digest = match calculate_file_digest(expected_digest.algorithm(), file_path) {
-        Ok(digest) => digest,
-        Err(err) => {
-            return Err(err);
-        }
-    };
+pub async fn verify_file_digest(expected_digest: Digest, file_path: &Path) -> ClientResult<()> {
+    // Hash the file on a blocking thread to keep the worker free.
+    let algorithm = expected_digest.algorithm();
+    let path = file_path.to_path_buf();
+    let digest = tokio::task::spawn_blocking(move || calculate_file_digest(algorithm, &path))
+        .await
+        .map_err(io::Error::other)??;
 
     if digest.to_string() != expected_digest.to_string() {
         return Err(ClientError::DigestMismatch(
@@ -251,7 +272,7 @@ mod tests {
     use tempfile::NamedTempFile;
 
     #[test]
-    fn is_blob_url_matches_oci_blob_urls() {
+    fn is_blob_digest_url_matches_oci_blob_urls() {
         let test_cases = vec![
             (
                 "http://registry.example.com/v2/library/ubuntu/blobs/sha256:b2c366cce7e68013d5441c6326d5a3e1b12aeb5ed58564d0fd3fa089bc29cb6e",
@@ -270,7 +291,7 @@ mod tests {
         ];
 
         for (url, expected) in test_cases {
-            assert_eq!(is_blob_url(url), expected);
+            assert_eq!(is_blob_digest_url(url), expected);
         }
     }
 
@@ -370,6 +391,74 @@ mod tests {
     }
 
     #[test]
+    fn extract_from_manifest_url_parses_oci_manifest_urls() {
+        let test_cases = vec![
+            (
+                "https://index.docker.io/v2/library/nginx/manifests/latest",
+                Some(("index.docker.io", "library/nginx", "latest")),
+            ),
+            (
+                "http://localhost:5000/v2/myrepo/manifests/1.0?ns=docker.io",
+                Some(("localhost:5000", "myrepo", "1.0")),
+            ),
+            (
+                "https://registry.example.com/v2/library/ubuntu/manifests/sha256:b2c366cce7e68013d5441c6326d5a3e1b12aeb5ed58564d0fd3fa089bc29cb6e",
+                Some((
+                    "registry.example.com",
+                    "library/ubuntu",
+                    "sha256:b2c366cce7e68013d5441c6326d5a3e1b12aeb5ed58564d0fd3fa089bc29cb6e",
+                )),
+            ),
+            (
+                "https://art.example.com/artifactory/api/docker/remote/v2/library/nginx/manifests/latest",
+                Some((
+                    "art.example.com/artifactory/api/docker/remote",
+                    "library/nginx",
+                    "latest",
+                )),
+            ),
+            (
+                "https://ghcr.io/v2/org/v2/app/manifests/1.0",
+                Some(("ghcr.io", "org/v2/app", "1.0")),
+            ),
+            (
+                "http://registry.example.com/v2/library/ubuntu/blobs/sha256:abc",
+                None,
+            ),
+            ("https://example.com/file.txt", None),
+            ("not-a-url", None),
+        ];
+
+        for (url, expected) in test_cases {
+            assert_eq!(Digest::extract_from_manifest_url(url), expected);
+        }
+    }
+
+    #[test]
+    fn is_manifest_url_matches_oci_manifest_urls() {
+        let test_cases = vec![
+            (
+                "http://registry.example.com/v2/library/ubuntu/manifests/sha256:b2c366cce7e68013d5441c6326d5a3e1b12aeb5ed58564d0fd3fa089bc29cb6e",
+                true,
+            ),
+            (
+                "http://localhost:5000/v2/myrepo/manifests/latest?ns=docker.io",
+                true,
+            ),
+            (
+                "http://registry.example.com/v2/library/ubuntu/blobs/sha256:b2c366cce7e68013d5441c6326d5a3e1b12aeb5ed58564d0fd3fa089bc29cb6e",
+                false,
+            ),
+            ("http://registry.example.com/manifests/latest", false),
+            ("https://example.com/file.txt", false),
+        ];
+
+        for (url, expected) in test_cases {
+            assert_eq!(is_manifest_url(url), expected);
+        }
+    }
+
+    #[test]
     fn is_manifest_digest_url_requires_a_supported_digest() {
         let test_cases = vec![
             (
@@ -405,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_from_manifest_url_parses_oci_manifest_digests() {
+    fn extract_from_manifest_digest_url_parses_oci_manifest_digests() {
         let test_cases: Vec<(&str, fn(Option<Digest>))> = vec![
             (
                 "http://registry.example.com/v2/library/ubuntu/manifests/sha256:b2c366cce7e68013d5441c6326d5a3e1b12aeb5ed58564d0fd3fa089bc29cb6e",
@@ -451,7 +540,7 @@ mod tests {
         ];
 
         for (url, expect) in test_cases {
-            expect(Digest::extract_from_manifest_url(url));
+            expect(Digest::extract_from_manifest_digest_url(url));
         }
     }
 
@@ -560,8 +649,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn verify_file_digest_accepts_only_the_matching_digest() {
+    #[tokio::test]
+    async fn verify_file_digest_accepts_only_the_matching_digest() {
         let temp_file = NamedTempFile::new().unwrap();
         std::fs::write(temp_file.path(), b"test content").unwrap();
 
@@ -589,10 +678,13 @@ mod tests {
         ];
 
         for (algorithm, encoded, expect) in test_cases {
-            expect(verify_file_digest(
-                Digest::new(algorithm, encoded.to_string()),
-                temp_file.path(),
-            ));
+            expect(
+                verify_file_digest(
+                    Digest::new(algorithm, encoded.to_string()),
+                    temp_file.path(),
+                )
+                .await,
+            );
         }
     }
 }

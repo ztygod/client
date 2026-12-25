@@ -9,15 +9,20 @@ keywords.workspace = true
 license.workspace = true
 edition.workspace = true
 
+[features]
+fips = ["rustls/fips"]
+
 [dependencies]
 dragonfly-client-core.workspace = true
 dragonfly-api.workspace = true
+dragonfly-hashring.workspace = true
 async-trait.workspace = true
 http-range-header.workspace = true
 http.workspace = true
 tracing.workspace = true
 serde.workspace = true
 url.workspace = true
+oci-spec.workspace = true
 percent-encoding.workspace = true
 regex.workspace = true
 reqwest.workspace = true
@@ -25,6 +30,7 @@ rcgen.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 rustls-pemfile.workspace = true
+rustls-platform-verifier.workspace = true
 fs2.workspace = true
 sha2.workspace = true
 uuid.workspace = true
@@ -36,7 +42,6 @@ leaky-bucket.workspace = true
 lru.workspace = true
 tokio.workspace = true
 bytes.workspace = true
-hashring.workspace = true
 local-ip-address.workspace = true
 dashmap.workspace = true
 humantime-serde.workspace = true
@@ -52,4 +57,5 @@ libc = "0.2.186"
 
 [dev-dependencies]
 tempfile.workspace = true
+x509-parser.workspace = true
 mocktail.workspace = true
